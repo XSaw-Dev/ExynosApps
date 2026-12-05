@@ -1,0 +1,246 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isConversationMember(conversationId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
+        request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.memberUids;
+    }
+
+    function isValidUser(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.handle is string && data.handle.size() >= 4 && data.handle.size() <= 32 && data.handle.matches('^[a-zA-Z0-9_]+$') &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        data.notificationsEnabled is bool &&
+        (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 120)) &&
+        (!('fcmToken' in data) || data.fcmToken == null || (data.fcmToken is string && data.fcmToken.size() <= 512)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidUserHandle(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.handle is string && data.handle.size() >= 4 && data.handle.size() <= 32 && data.handle.matches('^[a-zA-Z0-9_]+$') &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidGroupInvite(data) {
+      return data.inviteCode is string && data.inviteCode.size() >= 6 && data.inviteCode.size() <= 16 && data.inviteCode.matches('^[A-Z0-9]+$') &&
+        isValidId(data.conversationId) &&
+        data.groupName is string && data.groupName.size() >= 1 && data.groupName.size() <= 80 &&
+        data.creatorId is string && data.creatorId.size() >= 1 && data.creatorId.size() <= 128 &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidConversation(data) {
+      return data.type in ['DIRECT', 'GROUP'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+        (!('description' in data) || data.description == null || (data.description is string && data.description.size() <= 200)) &&
+        data.creatorId is string && data.creatorId.size() >= 1 && data.creatorId.size() <= 128 &&
+        data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 50 &&
+        (data.memberUids.size() == 0 || data.memberUids[0] is string) &&
+        data.memberNames is map && data.memberNames.size() >= 1 && data.memberNames.size() <= 50 &&
+        (!('inviteCode' in data) || data.inviteCode == null || (data.inviteCode is string && data.inviteCode.size() >= 6 && data.inviteCode.size() <= 16 && data.inviteCode.matches('^[A-Z0-9]+$'))) &&
+        (!('lastJoinCode' in data) || data.lastJoinCode == null || (data.lastJoinCode is string && data.lastJoinCode.size() >= 6 && data.lastJoinCode.size() <= 16 && data.lastJoinCode.matches('^[A-Z0-9]+$'))) &&
+        data.lastMessageText is string && data.lastMessageText.size() <= 160 &&
+        data.lastMessageSenderId is string && data.lastMessageSenderId.size() <= 128 &&
+        data.lastMessageType in ['TEXT', 'IMAGE', 'SYSTEM'] &&
+        isValidTimestamp(data.lastMessageAt) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMessage(data) {
+      return isValidId(data.conversationId) &&
+        data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+        data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 60 &&
+        data.type in ['TEXT', 'IMAGE', 'SYSTEM'] &&
+        data.text is string && data.text.size() <= 1000 &&
+        (
+          (data.type == 'IMAGE' && ('imageData' in data) && data.imageData is string && data.imageData.size() >= 8 && data.imageData.size() <= 350000) ||
+          (data.type != 'IMAGE' && data.text.size() >= 1 && !('imageData' in data))
+        ) &&
+        (!('imageWidth' in data) || data.imageWidth == null || (data.imageWidth is int && data.imageWidth >= 0 && data.imageWidth <= 4096)) &&
+        (!('imageHeight' in data) || data.imageHeight == null || (data.imageHeight is int && data.imageHeight >= 0 && data.imageHeight <= 4096)) &&
+        (!('originalBytes' in data) || data.originalBytes == null || (data.originalBytes is int && data.originalBytes >= 0 && data.originalBytes <= 100000000)) &&
+        (!('compressedBytes' in data) || data.compressedBytes == null || (data.compressedBytes is int && data.compressedBytes >= 0 && data.compressedBytes <= 350000)) &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    // 1. Private User Profile (PII isolated to owner)
+    match /users/{userId} {
+      allow get, list: if isSignedIn() && request.auth.uid == userId;
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        incoming().userId == request.auth.uid &&
+        incoming().keys().hasAll(['userId', 'handle', 'displayName', 'notificationsEnabled', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'handle', 'displayName', 'email', 'fcmToken', 'notificationsEnabled', 'createdAt', 'updatedAt']) &&
+        isValidUser(incoming());
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUser(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().handle == existing().handle &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'fcmToken', 'notificationsEnabled', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // 2. Public Exynos ID Handle Directory (no PII, exact get lookup only)
+    match /user_handles/{handle} {
+      allow get: if isSignedIn() && isValidId(handle);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        isValidId(handle) &&
+        incoming().userId == request.auth.uid &&
+        incoming().handle == handle &&
+        incoming().keys().hasAll(['userId', 'handle', 'displayName', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'handle', 'displayName', 'updatedAt']) &&
+        isValidUserHandle(incoming());
+
+      allow update: if isSignedIn() &&
+        isValidId(handle) &&
+        isValidUserHandle(incoming()) &&
+        existing().userId == request.auth.uid &&
+        incoming().userId == existing().userId &&
+        incoming().handle == existing().handle &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(handle) && existing().userId == request.auth.uid;
+    }
+
+    // 3. Group Invite Codes (exact get lookup only)
+    match /group_invites/{inviteCode} {
+      allow get: if isSignedIn() && isValidId(inviteCode);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        isValidId(inviteCode) &&
+        incoming().creatorId == request.auth.uid &&
+        incoming().inviteCode == inviteCode &&
+        incoming().keys().hasAll(['inviteCode', 'conversationId', 'groupName', 'creatorId', 'createdAt']) &&
+        incoming().keys().hasOnly(['inviteCode', 'conversationId', 'groupName', 'creatorId', 'createdAt']) &&
+        isValidGroupInvite(incoming());
+
+      allow update: if false;
+
+      allow delete: if isSignedIn() && isValidId(inviteCode) && existing().creatorId == request.auth.uid;
+    }
+
+    // 4. Conversations (Direct & Group)
+    match /conversations/{conversationId} {
+      allow get: if isSignedIn() && isValidId(conversationId) && (resource == null || request.auth.uid in existing().memberUids);
+      allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+
+      allow create: if isSignedIn() &&
+        isValidId(conversationId) &&
+        incoming().creatorId == request.auth.uid &&
+        request.auth.uid in incoming().memberUids &&
+        incoming().keys().hasAll(['type', 'title', 'creatorId', 'memberUids', 'memberNames', 'lastMessageText', 'lastMessageSenderId', 'lastMessageType', 'lastMessageAt', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['type', 'title', 'description', 'creatorId', 'memberUids', 'memberNames', 'inviteCode', 'lastMessageText', 'lastMessageSenderId', 'lastMessageType', 'lastMessageAt', 'createdAt', 'updatedAt']) &&
+        (incoming().type != 'GROUP' || ('inviteCode' in incoming() && incoming().inviteCode is string)) &&
+        isValidConversation(incoming());
+
+      allow update: if isSignedIn() &&
+        isValidId(conversationId) &&
+        isValidConversation(incoming()) &&
+        incoming().creatorId == existing().creatorId &&
+        incoming().type == existing().type &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          // Action 1: Member updates last-message summary after sending a message
+          (
+            request.auth.uid in existing().memberUids &&
+            incoming().memberUids == existing().memberUids &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageText', 'lastMessageSenderId', 'lastMessageType', 'lastMessageAt', 'updatedAt'])
+          ) ||
+          // Action 2: Group creator edits group info or manages members
+          (
+            existing().type == 'GROUP' &&
+            existing().creatorId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'memberUids', 'memberNames', 'updatedAt'])
+          ) ||
+          // Action 3: Signed-in user joins GROUP using valid invite code
+          (
+            existing().type == 'GROUP' &&
+            !(request.auth.uid in existing().memberUids) &&
+            ('inviteCode' in existing()) &&
+            existing().inviteCode is string &&
+            incoming().lastJoinCode == existing().inviteCode &&
+            incoming().memberUids.hasAll(existing().memberUids) &&
+            incoming().memberUids.size() == existing().memberUids.size() + 1 &&
+            request.auth.uid in incoming().memberUids &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'memberNames', 'lastJoinCode', 'updatedAt'])
+          ) ||
+          // Action 4: Non-creator member leaves GROUP
+          (
+            existing().type == 'GROUP' &&
+            request.auth.uid in existing().memberUids &&
+            request.auth.uid != existing().creatorId &&
+            !(request.auth.uid in incoming().memberUids) &&
+            existing().memberUids.hasAll(incoming().memberUids) &&
+            incoming().memberUids.size() == existing().memberUids.size() - 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'memberNames', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidId(conversationId) && existing().creatorId == request.auth.uid;
+
+      // 5. Messages Subcollection
+      match /messages/{messageId} {
+        allow get: if isSignedIn() && isValidId(conversationId) && isValidId(messageId) && isConversationMember(conversationId);
+        allow list: if isSignedIn() && isValidId(conversationId) && isConversationMember(conversationId);
+
+        allow create: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          incoming().senderId == request.auth.uid &&
+          incoming().conversationId == conversationId &&
+          incoming().keys().hasAll(['conversationId', 'senderId', 'senderName', 'type', 'text', 'createdAt']) &&
+          incoming().keys().hasOnly(['conversationId', 'senderId', 'senderName', 'type', 'text', 'imageData', 'imageWidth', 'imageHeight', 'originalBytes', 'compressedBytes', 'createdAt']) &&
+          isValidMessage(incoming()) &&
+          isConversationMember(conversationId);
+
+        allow update: if false;
+
+        allow delete: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          existing().senderId == request.auth.uid &&
+          isConversationMember(conversationId);
+      }
+    }
+  }
+}

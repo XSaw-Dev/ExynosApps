@@ -1,0 +1,126 @@
+package com.example.data.model
+
+import androidx.annotation.Keep
+import com.google.firebase.Timestamp
+import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.ServerTimestamp
+
+@Keep
+@IgnoreExtraProperties
+data class UserProfile(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val handle: String = "",
+    val displayName: String = "",
+    val email: String? = null,
+    val fcmToken: String? = null,
+    val notificationsEnabled: Boolean = true,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class UserHandle(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val handle: String = "",
+    val displayName: String = "",
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class GroupInvite(
+    @DocumentId val id: String = "",
+    val inviteCode: String = "",
+    val conversationId: String = "",
+    val groupName: String = "",
+    val creatorId: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class Conversation(
+    @DocumentId val id: String = "",
+    val type: String = "DIRECT",
+    val title: String = "",
+    val description: String? = null,
+    val creatorId: String = "",
+    val memberUids: List<String> = emptyList(),
+    val memberNames: Map<String, String> = emptyMap(),
+    val inviteCode: String? = null,
+    val lastJoinCode: String? = null,
+    val lastMessageText: String = "",
+    val lastMessageSenderId: String = "",
+    val lastMessageType: String = "TEXT",
+    @ServerTimestamp val lastMessageAt: Timestamp? = null,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun displayTitle(currentUserId: String): String {
+        if (type == "GROUP") return title.ifBlank { "Grup" }
+        val otherEntry = memberNames.entries.firstOrNull { it.key != currentUserId }
+        return otherEntry?.value?.ifBlank { title } ?: title.ifBlank { "Obrolan" }
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class ChatMessage(
+    @DocumentId val id: String = "",
+    val conversationId: String = "",
+    val senderId: String = "",
+    val senderName: String = "",
+    val type: String = "TEXT",
+    val text: String = "",
+    val imageData: String? = null,
+    val imageWidth: Long = 0L,
+    val imageHeight: Long = 0L,
+    val originalBytes: Long = 0L,
+    val compressedBytes: Long = 0L,
+    @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+enum class CompressionPreset(
+    val title: String,
+    val subtitle: String,
+    val maxDimension: Int,
+    val webpQuality: Int,
+    val targetMaxBytes: Int
+) {
+    ECO(
+        title = "Ultra Hemat",
+        subtitle = "Maks 480px • WebP 42% (~18-40 KB)",
+        maxDimension = 480,
+        webpQuality = 42,
+        targetMaxBytes = 85_000
+    ),
+    BALANCED(
+        title = "Seimbang",
+        subtitle = "Maks 720px • WebP 62% (~45-95 KB)",
+        maxDimension = 720,
+        webpQuality = 62,
+        targetMaxBytes = 150_000
+    ),
+    CLEAR(
+        title = "Jernih",
+        subtitle = "Maks 1024px • WebP 76% (~95-210 KB)",
+        maxDimension = 1024,
+        webpQuality = 76,
+        targetMaxBytes = 230_000
+    );
+
+    companion object {
+        fun fromRaw(raw: String?): CompressionPreset =
+            entries.firstOrNull { it.name == raw } ?: ECO
+    }
+}
+
+sealed interface UiState<out T> {
+    data object Loading : UiState<Nothing>
+    data class Success<T>(val data: T) : UiState<T>
+    data class Error(val message: String) : UiState<Nothing>
+}

@@ -1,0 +1,108 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Private user account record including FCM push token and notification preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the user." },
+        "handle": { "type": "string", "description": "Unique Exynos ID handle for friend/group lookup." },
+        "displayName": { "type": "string", "description": "Display name shown in chats." },
+        "email": { "type": "string", "description": "User email address (PII, owner-only)." },
+        "fcmToken": { "type": "string", "description": "Firebase Cloud Messaging registration token." },
+        "notificationsEnabled": { "type": "boolean", "description": "Whether real-time notifications are enabled." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["userId", "handle", "displayName", "notificationsEnabled", "createdAt", "updatedAt"]
+    },
+    "UserHandle": {
+      "title": "UserHandle",
+      "description": "Non-PII lookup card mapping a user's Exynos ID handle to their UID and display name.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID." },
+        "handle": { "type": "string", "description": "Unique Exynos ID handle." },
+        "displayName": { "type": "string", "description": "Public display name." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
+      },
+      "required": ["userId", "handle", "displayName", "updatedAt"]
+    },
+    "GroupInvite": {
+      "title": "GroupInvite",
+      "description": "Lookup document mapping a short group invite code to a group conversation.",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "description": "Uppercase alphanumeric invite code." },
+        "conversationId": { "type": "string", "description": "Target group conversation ID." },
+        "groupName": { "type": "string", "description": "Group display title." },
+        "creatorId": { "type": "string", "description": "UID of the group creator." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
+      },
+      "required": ["inviteCode", "conversationId", "groupName", "creatorId", "createdAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A direct 1-on-1 or group chat room with bounded member list and last-message summary.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["DIRECT", "GROUP"], "description": "Conversation type." },
+        "title": { "type": "string", "description": "Group name or direct chat label." },
+        "description": { "type": "string", "description": "Optional group topic or description." },
+        "creatorId": { "type": "string", "description": "UID of the creator." },
+        "memberUids": { "type": "array", "description": "Bounded list of member UIDs (max 50)." },
+        "memberNames": { "type": "object", "description": "Map of UID to display name for zero-extra-read rendering." },
+        "inviteCode": { "type": "string", "description": "Optional invite code for GROUP conversations." },
+        "lastJoinCode": { "type": "string", "description": "Invite code supplied when joining a GROUP." },
+        "lastMessageText": { "type": "string", "description": "Preview of the latest message." },
+        "lastMessageSenderId": { "type": "string", "description": "UID of the latest message sender." },
+        "lastMessageType": { "type": "string", "enum": ["TEXT", "IMAGE", "SYSTEM"], "description": "Type of latest message." },
+        "lastMessageAt": { "type": "string", "format": "date-time", "description": "Server timestamp of latest message." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["type", "title", "creatorId", "memberUids", "memberNames", "lastMessageText", "lastMessageSenderId", "lastMessageType", "lastMessageAt", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Lightweight chat message supporting text and WebP-compressed inline images.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "description": "Parent conversation ID." },
+        "senderId": { "type": "string", "description": "Sender Firebase Auth UID." },
+        "senderName": { "type": "string", "description": "Sender display name." },
+        "type": { "type": "string", "enum": ["TEXT", "IMAGE", "SYSTEM"], "description": "Message payload type." },
+        "text": { "type": "string", "description": "Message text or optional image caption." },
+        "imageData": { "type": "string", "description": "Base64-encoded compressed WebP image payload." },
+        "imageWidth": { "type": "integer", "description": "Compressed image width in pixels." },
+        "imageHeight": { "type": "integer", "description": "Compressed image height in pixels." },
+        "originalBytes": { "type": "integer", "description": "Original image size in bytes before compression." },
+        "compressedBytes": { "type": "integer", "description": "Compressed image size in bytes." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on send." }
+      },
+      "required": ["conversationId", "senderId", "senderName", "type", "text", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Private user profile and FCM token store."
+    },
+    "/user_handles/{handle}": {
+      "schema": { "$ref": "#/entities/UserHandle" },
+      "description": "Public handle lookup for direct chats and group invitations."
+    },
+    "/group_invites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/GroupInvite" },
+      "description": "Group invite code directory."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Direct and group chat metadata."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Messages belonging to a conversation."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "ExynosGram",
+  "description": "Lightweight group and direct chat app optimized for low-end devices with efficient image compression and minimal data usage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

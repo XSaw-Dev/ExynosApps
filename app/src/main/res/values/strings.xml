@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">ExynosGram</string>
+    <string name="tagline">Chat ultra-ringan &amp; hemat kuota</string>
+    <string name="sign_in_google">Masuk dengan Google</string>
+    <string name="tab_chats">Obrolan</string>
+    <string name="tab_data_saver">Hemat Data</string>
+    <string name="channel_messages_name">Pesan Real-Time</string>
+    <string name="channel_messages_desc">Notifikasi ringan untuk pesan baru ExynosGram</string>
+</resources>
