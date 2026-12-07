@@ -81,6 +81,11 @@
         "imageHeight": { "type": "integer", "description": "Compressed image height in pixels." },
         "originalBytes": { "type": "integer", "description": "Original image size in bytes before compression." },
         "compressedBytes": { "type": "integer", "description": "Compressed image size in bytes." },
+        "replyToId": { "type": "string", "description": "Optional ID of quoted/replied message." },
+        "replyToSender": { "type": "string", "description": "Optional sender name of quoted message." },
+        "replyToText": { "type": "string", "description": "Optional preview text of quoted message." },
+        "reactions": { "type": "object", "description": "Map of user UID to emoji reaction." },
+        "downloadedBy": { "type": "array", "description": "List of member UIDs who downloaded the message to local Room DB." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on send." }
       },
       "required": ["conversationId", "senderId", "senderName", "type", "text", "createdAt"]

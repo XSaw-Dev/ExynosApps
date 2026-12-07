@@ -93,6 +93,11 @@ service cloud.firestore {
         (!('imageHeight' in data) || data.imageHeight == null || (data.imageHeight is int && data.imageHeight >= 0 && data.imageHeight <= 4096)) &&
         (!('originalBytes' in data) || data.originalBytes == null || (data.originalBytes is int && data.originalBytes >= 0 && data.originalBytes <= 100000000)) &&
         (!('compressedBytes' in data) || data.compressedBytes == null || (data.compressedBytes is int && data.compressedBytes >= 0 && data.compressedBytes <= 350000)) &&
+        (!('replyToId' in data) || data.replyToId == null || (data.replyToId is string && data.replyToId.size() <= 128)) &&
+        (!('replyToSender' in data) || data.replyToSender == null || (data.replyToSender is string && data.replyToSender.size() <= 60)) &&
+        (!('replyToText' in data) || data.replyToText == null || (data.replyToText is string && data.replyToText.size() <= 200)) &&
+        (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 50)) &&
+        (!('downloadedBy' in data) || (data.downloadedBy is list && data.downloadedBy.size() <= 50)) &&
         isValidTimestamp(data.createdAt);
     }
 
@@ -232,16 +237,26 @@ service cloud.firestore {
           incoming().senderId == request.auth.uid &&
           incoming().conversationId == conversationId &&
           incoming().keys().hasAll(['conversationId', 'senderId', 'senderName', 'type', 'text', 'createdAt']) &&
-          incoming().keys().hasOnly(['conversationId', 'senderId', 'senderName', 'type', 'text', 'imageData', 'imageWidth', 'imageHeight', 'originalBytes', 'compressedBytes', 'createdAt']) &&
+          incoming().keys().hasOnly(['conversationId', 'senderId', 'senderName', 'type', 'text', 'imageData', 'imageWidth', 'imageHeight', 'originalBytes', 'compressedBytes', 'replyToId', 'replyToSender', 'replyToText', 'reactions', 'downloadedBy', 'createdAt']) &&
           isValidMessage(incoming()) &&
           isConversationMember(conversationId);
 
-        allow update: if false;
+        allow update: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          isConversationMember(conversationId) &&
+          incoming().conversationId == existing().conversationId &&
+          incoming().senderId == existing().senderId &&
+          incoming().senderName == existing().senderName &&
+          incoming().type == existing().type &&
+          incoming().text == existing().text &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['downloadedBy', 'reactions']) &&
+          isValidMessage(incoming());
 
         allow delete: if isSignedIn() &&
           isValidId(conversationId) &&
           isValidId(messageId) &&
-          existing().senderId == request.auth.uid &&
           isConversationMember(conversationId);
       }
     }

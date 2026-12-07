@@ -71,15 +71,23 @@ data class Conversation(
     val lastMessageText: String = "",
     val lastMessageSenderId: String = "",
     val lastMessageType: String = "TEXT",
+    val unreadCount: Int = 0,
+    val bluetoothAddress: String? = null,
     @ServerTimestamp val lastMessageAt: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
     fun displayTitle(currentUserId: String): String {
         if (type == "GROUP") return title.ifBlank { "Grup" }
+        if (type == "BLUETOOTH") return title.ifBlank { "Perangkat Bluetooth" }
         val otherEntry = memberNames.entries.firstOrNull { it.key != currentUserId }
         return otherEntry?.value?.ifBlank { title } ?: title.ifBlank { "Obrolan" }
     }
+}
+
+enum class TransportMode {
+    SERVER_RELAY,
+    BLUETOOTH_P2P
 }
 
 @Keep
@@ -96,6 +104,14 @@ data class ChatMessage(
     val imageHeight: Long = 0L,
     val originalBytes: Long = 0L,
     val compressedBytes: Long = 0L,
+    val replyToId: String? = null,
+    val replyToSender: String? = null,
+    val replyToText: String? = null,
+    val reactions: Map<String, String> = emptyMap(),
+    val downloadedBy: List<String> = emptyList(),
+    val transport: String = "RELAY",
+    val serverCleared: Boolean = false,
+    val pinnedLocally: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null
 )
 

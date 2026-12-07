@@ -5,9 +5,14 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.bluetooth.BluetoothChatManager
+import com.example.bluetooth.BluetoothConnectionState
+import com.example.bluetooth.BluetoothPeer
+import com.example.bluetooth.BluetoothWirePacket
 import com.example.data.model.ChatMessage
 import com.example.data.model.CompressionPreset
 import com.example.data.model.Conversation
+import com.example.data.model.TransportMode
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
 import com.example.data.preferences.DataSaverPreferences
@@ -17,14 +22,14 @@ import com.example.data.repository.ServerLoadMetrics
 import com.example.notifications.NotificationHelper
 import com.example.util.CompressedImageResult
 import com.example.util.ImageCompressor
-import com.example.util.WriteRateLimiter
 import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -39,17 +44,17 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
-import kotlin.math.ceil
+import java.util.Date
+import java.util.UUID
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ExynosViewModel(
     private val repository: ChatRepository,
     private val preferences: DataSaverPreferences,
+    val bluetoothManager: BluetoothChatManager,
     private val appContext: Context,
     val currentUserId: String
 ) : ViewModel() {
-
-    private val rateLimiter = WriteRateLimiter()
 
     private val _activeConversationId = MutableStateFlow<String?>(null)
     val activeConversationId: StateFlow<String?> = _activeConversationId.asStateFlow()
@@ -69,15 +74,35 @@ class ExynosViewModel(
     private val _isSavingProfile = MutableStateFlow(false)
     val isSavingProfile: StateFlow<Boolean> = _isSavingProfile.asStateFlow()
 
-    private val _olderMessages = MutableStateFlow<List<ChatMessage>>(emptyList())
-    private val _olderCursor = MutableStateFlow<DocumentSnapshot?>(null)
-    private val _hasMoreOlderMessages = MutableStateFlow(false)
-    val hasMoreOlderMessages: StateFlow<Boolean> = _hasMoreOlderMessages.asStateFlow()
+    private val _transportMode = MutableStateFlow(TransportMode.SERVER_RELAY)
+    val transportMode: StateFlow<TransportMode> = _transportMode.asStateFlow()
 
-    private val _isLoadingOlderMessages = MutableStateFlow(false)
-    val isLoadingOlderMessages: StateFlow<Boolean> = _isLoadingOlderMessages.asStateFlow()
+    private val _replyingTo = MutableStateFlow<ChatMessage?>(null)
+    val replyingTo: StateFlow<ChatMessage?> = _replyingTo.asStateFlow()
+
+    private val _chatSearchQuery = MutableStateFlow("")
+    val chatSearchQuery: StateFlow<String> = _chatSearchQuery.asStateFlow()
+
+    private val _inChatSearchQuery = MutableStateFlow("")
+    val inChatSearchQuery: StateFlow<String> = _inChatSearchQuery.asStateFlow()
+
+    private val _bluetoothPeerTyping = MutableStateFlow(false)
+    val bluetoothPeerTyping: StateFlow<Boolean> = _bluetoothPeerTyping.asStateFlow()
+
+    val bluetoothConnectionState: StateFlow<BluetoothConnectionState> = bluetoothManager.connectionState
+    val bluetoothSupported: StateFlow<Boolean> = bluetoothManager.bluetoothSupported
+    val bluetoothEnabled: StateFlow<Boolean> = bluetoothManager.bluetoothEnabled
+    val isBluetoothScanning: StateFlow<Boolean> = bluetoothManager.isScanning
+    val pairedBluetoothDevices: StateFlow<List<BluetoothPeer>> = bluetoothManager.pairedDevices
+    val discoveredBluetoothDevices: StateFlow<List<BluetoothPeer>> = bluetoothManager.discoveredDevices
 
     val serverLoadMetrics: StateFlow<ServerLoadMetrics> = repository.serverLoadMetrics
+    val relayClearedLocalCount: StateFlow<Int> = repository.observeRelayClearedLocalCount(currentUserId)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = 0
+        )
 
     val settingsState: StateFlow<DataSaverSettings> = preferences.settingsFlow
         .stateIn(
@@ -100,22 +125,15 @@ class ExynosViewModel(
             initialValue = null
         )
 
+    /**
+     * Unlimited Local Vault conversations (merges Firestore Relay chats + Offline Bluetooth P2P chats).
+     */
     val conversationsState: StateFlow<UiState<List<Conversation>>> =
-        settingsState
-            .map { if (it.lowServerLoadMode) 20L else 30L }
-            .distinctUntilChanged()
-            .flatMapLatest { maxConvs ->
-                repository.observeConversations(currentUserId, maxItems = maxConvs)
-                    .map<List<Conversation>, UiState<List<Conversation>>> { UiState.Success(it) }
-                    .catch { error ->
-                        val firestoreError = generateSequence(error) { it.cause }
-                            .filterIsInstance<FirebaseFirestoreException>()
-                            .firstOrNull()
-                        if (firestoreError == null && error is CancellationException) throw error
-                        val rootError = firestoreError ?: error
-                        Log.w(TAG, "Error observing conversations", rootError)
-                        emit(UiState.Error(rootError.message ?: "Gagal memuat obrolan"))
-                    }
+        repository.observeLocalConversations(currentUserId)
+            .map<List<Conversation>, UiState<List<Conversation>>> { UiState.Success(it) }
+            .catch { error ->
+                if (error is CancellationException) throw error
+                emit(UiState.Error(error.message ?: "Gagal memuat obrolan lokal"))
             }
             .stateIn(
                 scope = viewModelScope,
@@ -123,59 +141,39 @@ class ExynosViewModel(
                 initialValue = UiState.Loading
             )
 
-    private val liveMessagesFlow = combine(
-        _activeConversationId,
-        settingsState.map { if (it.lowServerLoadMode) 15L else 25L }.distinctUntilChanged()
-    ) { convId, pageSize -> convId to pageSize }
-        .flatMapLatest { (convId, pageSize) ->
-            if (convId.isNullOrBlank()) {
-                flowOf(UiState.Success(emptyList()))
-            } else {
-                repository.observeMessages(convId, pageSize = pageSize)
-                    .map<_, UiState<List<ChatMessage>>> { page ->
-                        if (_olderMessages.value.isEmpty()) {
-                            _olderCursor.value = page.oldestSnapshot
-                            _hasMoreOlderMessages.value = page.hasMore
-                        }
-                        UiState.Success(page.messages)
-                    }
-                    .catch { error ->
-                        val firestoreError = generateSequence(error) { it.cause }
-                            .filterIsInstance<FirebaseFirestoreException>()
-                            .firstOrNull()
-                        if (firestoreError == null && error is CancellationException) throw error
-                        val rootError = firestoreError ?: error
-                        Log.w(TAG, "Error observing messages", rootError)
-                        emit(UiState.Error(rootError.message ?: "Gagal memuat pesan"))
-                    }
-            }
-        }
-
+    /**
+     * Unlimited Local Vault messages for the active conversation (instant offline load, no 15-msg cap).
+     */
     val activeMessagesState: StateFlow<UiState<List<ChatMessage>>> =
-        combine(liveMessagesFlow, _olderMessages) { liveState, older ->
-            when (liveState) {
-                is UiState.Success -> {
-                    if (older.isEmpty()) {
-                        liveState
-                    } else {
-                        val liveIds = liveState.data.mapTo(HashSet()) { it.id }
-                        val merged = liveState.data + older.filter { it.id !in liveIds }
-                        UiState.Success(merged)
-                    }
+        _activeConversationId
+            .flatMapLatest { convId ->
+                if (convId.isNullOrBlank()) {
+                    flowOf(UiState.Success(emptyList()))
+                } else {
+                    repository.observeLocalMessages(currentUserId, convId)
+                        .map<List<ChatMessage>, UiState<List<ChatMessage>>> { UiState.Success(it) }
+                        .catch { error ->
+                            if (error is CancellationException) throw error
+                            emit(UiState.Error(error.message ?: "Gagal memuat pesan lokal"))
+                        }
                 }
-                else -> liveState
             }
-        }.stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-            initialValue = UiState.Loading
-        )
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                initialValue = UiState.Loading
+            )
 
     private val seenConversationTimestamps = mutableMapOf<String, Long>()
     private var initialSnapshotProcessed = false
+    private val activeRelayJobs = mutableMapOf<String, Job>()
+    private var lastBtConnectedAddress: String? = null
 
     init {
         bootstrapUserSession()
+        startRemoteRelayConversationSync()
+        observeRelayConsumers()
+        observeBluetoothAutoModeAndPackets()
         observeIncomingMessageAlerts()
     }
 
@@ -198,7 +196,199 @@ class ExynosViewModel(
                 lastSyncedProfileKey = savedSettings.lastSyncedProfileKey,
                 onSyncedKey = { key -> preferences.saveLastSyncedProfileKey(key) }
             ).onFailure { e ->
-                _statusBanner.value = e.localizedMessage ?: "Gagal menyinkronkan profil"
+                Log.w(TAG, "Profile sync deferred (offline or unavailable): ${e.message}")
+            }
+
+            val handle = userProfile.value?.handle
+                ?: repository.generateHandleForUid(currentUserId)
+            bluetoothManager.updateLocalIdentity(
+                uid = currentUserId,
+                displayName = currentDisplayName(),
+                handle = handle
+            )
+        }
+
+        viewModelScope.launch {
+            userProfile.collect { profile ->
+                if (profile != null) {
+                    bluetoothManager.updateLocalIdentity(
+                        uid = currentUserId,
+                        displayName = profile.displayName,
+                        handle = profile.atUsername ?: profile.handle
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startRemoteRelayConversationSync() {
+        viewModelScope.launch {
+            repository.observeConversations(
+                userId = currentUserId,
+                maxItems = 100L,
+                activeConversationIdProvider = { _activeConversationId.value }
+            )
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    Log.w(TAG, "Relay conversation sync offline/paused: ${error.message}")
+                }
+                .collect { /* synced straight into Room vault */ }
+        }
+    }
+
+    /**
+     * Store-and-Forward Relay workers: listens to non-Bluetooth conversations so incoming messages
+     * are downloaded locally into Room and automatically cleared from Firestore server relay.
+     */
+    private fun observeRelayConsumers() {
+        viewModelScope.launch {
+            combine(conversationsState, _activeConversationId) { convState, activeId ->
+                val list = (convState as? UiState.Success)?.data.orEmpty()
+                    .filter { it.type != "BLUETOOTH" && !it.id.startsWith("bt_") }
+                val active = list.firstOrNull { it.id == activeId }
+                val others = list.filter { it.id != activeId }.take(8)
+                listOfNotNull(active) + others
+            }
+                .distinctUntilChanged { a, b ->
+                    a.map { it.id to it.memberUids.size } == b.map { it.id to it.memberUids.size }
+                }
+                .collect { targets ->
+                    val targetMap = targets.associateBy { it.id }
+                    val toCancel = activeRelayJobs.keys.filter { it !in targetMap }
+                    toCancel.forEach { id ->
+                        activeRelayJobs.remove(id)?.cancel()
+                    }
+                    targets.forEach { conv ->
+                        if (activeRelayJobs[conv.id]?.isActive != true) {
+                            activeRelayJobs[conv.id] = viewModelScope.launch {
+                                repository.syncAndConsumeRelayMessages(
+                                    userId = currentUserId,
+                                    conversationId = conv.id,
+                                    memberUids = conv.memberUids
+                                )
+                                    .catch { err ->
+                                        if (err is CancellationException) throw err
+                                        Log.w(TAG, "Relay stream paused for ${conv.id}: ${err.message}")
+                                    }
+                                    .collect { /* consumed to Room + deleted from Firestore */ }
+                            }
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun observeBluetoothAutoModeAndPackets() {
+        // Automatically enter Bluetooth mode whenever 2 phones connect over Bluetooth
+        viewModelScope.launch {
+            bluetoothManager.connectionState.collect { btState ->
+                when (btState) {
+                    is BluetoothConnectionState.Connected -> {
+                        val isNewConnection = lastBtConnectedAddress != btState.deviceAddress
+                        lastBtConnectedAddress = btState.deviceAddress
+                        _transportMode.value = TransportMode.BLUETOOTH_P2P
+
+                        val btConvId = repository.ensureBluetoothConversation(
+                            userId = currentUserId,
+                            peerUid = btState.peerUid.ifBlank { btState.deviceAddress },
+                            peerName = btState.peerDisplayName,
+                            deviceAddress = btState.deviceAddress
+                        )
+
+                        if (isNewConnection) {
+                            _statusBanner.value = "Bluetooth terhubung ke ${btState.peerDisplayName} • Mode Bluetooth aktif otomatis!"
+                            if (_activeConversationId.value == null || _activeConversationId.value?.startsWith("bt_") == true) {
+                                selectConversation(btConvId)
+                            }
+                        }
+                    }
+                    is BluetoothConnectionState.Listening,
+                    is BluetoothConnectionState.Disconnected -> {
+                        if (lastBtConnectedAddress != null) {
+                            lastBtConnectedAddress = null
+                            _bluetoothPeerTyping.value = false
+                            if (_transportMode.value == TransportMode.BLUETOOTH_P2P) {
+                                _transportMode.value = TransportMode.SERVER_RELAY
+                                _statusBanner.value = "Koneksi Bluetooth terputus • Kembali ke Mode Relay Server"
+                            }
+                        }
+                    }
+                    is BluetoothConnectionState.Connecting -> Unit
+                }
+            }
+        }
+
+        // Handle incoming P2P Bluetooth frames (CHAT, REACTION, TYPING, DELETE)
+        viewModelScope.launch {
+            bluetoothManager.incomingEvents.collect { event ->
+                val pkt = event.packet
+                val btConvId = ChatRepository.btConversationId(event.deviceAddress)
+                val peerName = pkt.senderName.ifBlank { event.deviceName }
+                val peerUid = pkt.senderId.ifBlank { event.deviceAddress }
+
+                when (pkt.kind) {
+                    "CHAT" -> {
+                        _bluetoothPeerTyping.value = false
+                        val msg = ChatMessage(
+                            id = pkt.messageId.ifBlank { UUID.randomUUID().toString() },
+                            conversationId = btConvId,
+                            senderId = peerUid,
+                            senderName = peerName,
+                            type = pkt.msgType.ifBlank { "TEXT" },
+                            text = pkt.text,
+                            imageData = pkt.imageData,
+                            imageWidth = pkt.imageWidth,
+                            imageHeight = pkt.imageHeight,
+                            originalBytes = pkt.originalBytes,
+                            compressedBytes = pkt.compressedBytes,
+                            replyToId = pkt.replyToId,
+                            replyToSender = pkt.replyToSender,
+                            replyToText = pkt.replyToText,
+                            transport = "BLUETOOTH",
+                            serverCleared = true,
+                            createdAt = Timestamp(Date(pkt.createdAtMillis))
+                        )
+                        val isOpenHere = _activeConversationId.value == btConvId
+                        repository.saveBluetoothConversationAndMessage(
+                            userId = currentUserId,
+                            peerUid = peerUid,
+                            peerName = peerName,
+                            deviceAddress = event.deviceAddress,
+                            message = msg,
+                            isIncoming = true,
+                            isActiveChat = isOpenHere
+                        )
+                        if (!isOpenHere && settingsState.value.notificationsEnabled) {
+                            val body = if (msg.type == "IMAGE") {
+                                if (msg.text.isNotBlank()) "📷 ${msg.text}" else "📷 Foto Bluetooth"
+                            } else msg.text
+                            NotificationHelper.showChatNotification(
+                                context = appContext,
+                                conversationId = btConvId,
+                                title = "$peerName (Bluetooth)",
+                                body = body
+                            )
+                        }
+                    }
+                    "REACTION" -> {
+                        if (pkt.messageId.isNotBlank()) {
+                            repository.applyRemoteReaction(
+                                ownerUid = currentUserId,
+                                messageId = pkt.messageId,
+                                reactorUid = peerUid,
+                                emoji = pkt.text
+                            )
+                        }
+                    }
+                    "TYPING" -> {
+                        _bluetoothPeerTyping.value = pkt.text == "1"
+                    }
+                    "DELETE" -> {
+                        if (pkt.messageId.isNotBlank()) {
+                            repository.deleteMessage(btConvId, pkt.messageId)
+                        }
+                    }
+                }
             }
         }
     }
@@ -218,6 +408,7 @@ class ExynosViewModel(
                 }
                 val notifEnabled = settingsState.value.notificationsEnabled
                 list.forEach { conv ->
+                    if (conv.type == "BLUETOOTH") return@forEach // Handled cleanly in BT packet collector
                     val ts = conv.lastMessageAt?.toDate()?.time ?: 0L
                     val prev = seenConversationTimestamps[conv.id] ?: 0L
                     seenConversationTimestamps[conv.id] = ts
@@ -248,36 +439,87 @@ class ExynosViewModel(
 
     fun selectConversation(conversationId: String?) {
         if (_activeConversationId.value != conversationId) {
-            _olderMessages.value = emptyList()
-            _olderCursor.value = null
-            _hasMoreOlderMessages.value = false
-            _isLoadingOlderMessages.value = false
+            _replyingTo.value = null
+            _inChatSearchQuery.value = ""
         }
         _activeConversationId.value = conversationId
         if (conversationId == null) {
             _pendingCompressedImage.value = null
+        } else {
+            viewModelScope.launch {
+                repository.markConversationRead(currentUserId, conversationId)
+            }
         }
     }
 
-    fun loadOlderMessages() {
-        val convId = _activeConversationId.value ?: return
-        val cursor = _olderCursor.value ?: return
-        if (_isLoadingOlderMessages.value) return
+    fun setReplyTarget(message: ChatMessage?) {
+        _replyingTo.value = message
+    }
 
-        viewModelScope.launch {
-            _isLoadingOlderMessages.value = true
-            repository.loadOlderMessages(convId, cursor)
-                .onSuccess { page ->
-                    val existingIds = _olderMessages.value.mapTo(HashSet()) { it.id }
-                    val appended = page.messages.filter { it.id !in existingIds }
-                    _olderMessages.value = _olderMessages.value + appended
-                    _olderCursor.value = page.oldestSnapshot
-                    _hasMoreOlderMessages.value = page.hasMore
-                }
-                .onFailure { e ->
-                    _statusBanner.value = e.localizedMessage ?: "Gagal memuat riwayat pesan"
-                }
-            _isLoadingOlderMessages.value = false
+    fun clearReplyTarget() {
+        _replyingTo.value = null
+    }
+
+    fun setChatSearchQuery(query: String) {
+        _chatSearchQuery.value = query
+    }
+
+    fun setInChatSearchQuery(query: String) {
+        _inChatSearchQuery.value = query
+    }
+
+    fun setTransportMode(mode: TransportMode) {
+        if (mode == TransportMode.BLUETOOTH_P2P &&
+            bluetoothConnectionState.value !is BluetoothConnectionState.Connected
+        ) {
+            _statusBanner.value = "Hubungkan perangkat Bluetooth terlebih dahulu untuk Mode Bluetooth."
+            return
+        }
+        _transportMode.value = mode
+    }
+
+    fun onBluetoothPermissionsGranted() {
+        bluetoothManager.refreshPairedDevices()
+        bluetoothManager.startServerIfPermitted()
+    }
+
+    fun refreshBluetoothDevices() {
+        bluetoothManager.refreshPairedDevices()
+    }
+
+    fun startBluetoothDiscovery() {
+        val started = bluetoothManager.startDiscovery()
+        if (!started) {
+            _statusBanner.value = "Pastikan Bluetooth aktif dan izin Bluetooth sudah diberikan."
+        }
+    }
+
+    fun stopBluetoothDiscovery() {
+        bluetoothManager.stopDiscovery()
+    }
+
+    fun connectBluetoothDevice(address: String) {
+        bluetoothManager.connectToAddress(address)
+    }
+
+    fun disconnectBluetooth() {
+        bluetoothManager.disconnect()
+    }
+
+    fun sendBluetoothTyping(isTyping: Boolean) {
+        val btState = bluetoothConnectionState.value
+        if (btState is BluetoothConnectionState.Connected &&
+            _activeConversationId.value == ChatRepository.btConversationId(btState.deviceAddress)
+        ) {
+            viewModelScope.launch {
+                bluetoothManager.sendPacket(
+                    BluetoothWirePacket(
+                        kind = "TYPING",
+                        senderId = currentUserId,
+                        text = if (isTyping) "1" else "0"
+                    )
+                )
+            }
         }
     }
 
@@ -377,47 +619,192 @@ class ExynosViewModel(
         _pendingCompressedImage.value = null
     }
 
+    /**
+     * Unlimited sending (no cooldown/burst caps): routes through Bluetooth P2P if in Bluetooth mode
+     * or inside a Bluetooth conversation, otherwise routes via Store-and-Forward Server Relay.
+     */
     fun sendMessage(conversationId: String, text: String) {
-        if (_isSendingMessage.value) return
         val pendingImg = _pendingCompressedImage.value
+        val replyTarget = _replyingTo.value
         val senderName = currentDisplayName()
         if (pendingImg == null && text.isBlank()) return
 
-        when (val decision = rateLimiter.tryAcquire(System.currentTimeMillis())) {
-            is WriteRateLimiter.Decision.Throttled -> {
-                repository.recordBlockedBurstWrite()
-                val waitSec = ceil(decision.waitMillis / 1000.0).toInt().coerceAtLeast(1)
-                _statusBanner.value = "Proteksi server aktif: tunggu ${waitSec}d sebelum mengirim lagi."
-                return
-            }
-            is WriteRateLimiter.Decision.Allowed -> Unit
-        }
+        val btState = bluetoothConnectionState.value
+        val isBtConversation = conversationId.startsWith("bt_")
+        val useBluetooth = isBtConversation ||
+            (_transportMode.value == TransportMode.BLUETOOTH_P2P && btState is BluetoothConnectionState.Connected)
 
         viewModelScope.launch {
             _isSendingMessage.value = true
-            val result = if (pendingImg != null) {
-                repository.sendImageMessage(conversationId, senderName, text, pendingImg).also { res ->
-                    if (res.isSuccess) {
-                        preferences.recordImageSavings(
-                            originalBytes = pendingImg.originalBytes,
-                            compressedBytes = pendingImg.compressedBytes.toLong()
+            if (useBluetooth) {
+                if (btState !is BluetoothConnectionState.Connected) {
+                    _statusBanner.value = "Perangkat Bluetooth sedang tidak terhubung."
+                    _isSendingMessage.value = false
+                    return@launch
+                }
+                val msgId = UUID.randomUUID().toString()
+                val nowMs = System.currentTimeMillis()
+                val replyPreview = replyTarget?.let {
+                    if (it.type == "IMAGE" && it.text.isBlank()) "📷 Foto" else it.text
+                }?.take(120)
+
+                val packet = if (pendingImg != null) {
+                    BluetoothWirePacket(
+                        kind = "CHAT",
+                        messageId = msgId,
+                        senderId = currentUserId,
+                        senderName = senderName,
+                        msgType = "IMAGE",
+                        text = text.trim(),
+                        imageData = pendingImg.base64Data,
+                        imageWidth = pendingImg.width.toLong(),
+                        imageHeight = pendingImg.height.toLong(),
+                        originalBytes = pendingImg.originalBytes,
+                        compressedBytes = pendingImg.compressedBytes.toLong(),
+                        replyToId = replyTarget?.id,
+                        replyToSender = replyTarget?.senderName,
+                        replyToText = replyPreview,
+                        createdAtMillis = nowMs
+                    )
+                } else {
+                    BluetoothWirePacket(
+                        kind = "CHAT",
+                        messageId = msgId,
+                        senderId = currentUserId,
+                        senderName = senderName,
+                        msgType = "TEXT",
+                        text = text.trim(),
+                        replyToId = replyTarget?.id,
+                        replyToSender = replyTarget?.senderName,
+                        replyToText = replyPreview,
+                        createdAtMillis = nowMs
+                    )
+                }
+
+                bluetoothManager.sendPacket(packet)
+                    .onSuccess {
+                        val localMsg = ChatMessage(
+                            id = msgId,
+                            conversationId = ChatRepository.btConversationId(btState.deviceAddress),
+                            senderId = currentUserId,
+                            senderName = senderName,
+                            type = packet.msgType,
+                            text = packet.text,
+                            imageData = packet.imageData,
+                            imageWidth = packet.imageWidth,
+                            imageHeight = packet.imageHeight,
+                            originalBytes = packet.originalBytes,
+                            compressedBytes = packet.compressedBytes,
+                            replyToId = packet.replyToId,
+                            replyToSender = packet.replyToSender,
+                            replyToText = packet.replyToText,
+                            transport = "BLUETOOTH",
+                            serverCleared = true,
+                            createdAt = Timestamp(Date(nowMs))
                         )
-                        _pendingCompressedImage.value = null
+                        repository.saveBluetoothConversationAndMessage(
+                            userId = currentUserId,
+                            peerUid = btState.peerUid.ifBlank { btState.deviceAddress },
+                            peerName = btState.peerDisplayName,
+                            deviceAddress = btState.deviceAddress,
+                            message = localMsg,
+                            isIncoming = false,
+                            isActiveChat = true
+                        )
+                        if (pendingImg != null) {
+                            preferences.recordImageSavings(
+                                originalBytes = pendingImg.originalBytes,
+                                compressedBytes = pendingImg.compressedBytes.toLong()
+                            )
+                            _pendingCompressedImage.value = null
+                        }
+                        _replyingTo.value = null
+                    }
+                    .onFailure { e ->
+                        _statusBanner.value = e.localizedMessage ?: "Gagal mengirim via Bluetooth"
+                    }
+            } else {
+                val result = if (pendingImg != null) {
+                    repository.sendImageMessage(conversationId, senderName, text, pendingImg, replyTarget).also { res ->
+                        if (res.isSuccess) {
+                            preferences.recordImageSavings(
+                                originalBytes = pendingImg.originalBytes,
+                                compressedBytes = pendingImg.compressedBytes.toLong()
+                            )
+                            _pendingCompressedImage.value = null
+                            _replyingTo.value = null
+                        }
+                    }
+                } else {
+                    repository.sendTextMessage(conversationId, senderName, text, replyTarget).also { res ->
+                        if (res.isSuccess) {
+                            _replyingTo.value = null
+                        }
                     }
                 }
-            } else {
-                repository.sendTextMessage(conversationId, senderName, text)
-            }
-            result.onFailure { e ->
-                _statusBanner.value = e.localizedMessage ?: "Gagal mengirim pesan"
+                result.onFailure { e ->
+                    _statusBanner.value = e.localizedMessage ?: "Gagal mengirim pesan"
+                }
             }
             _isSendingMessage.value = false
+        }
+    }
+
+    fun toggleReaction(conversationId: String, message: ChatMessage, emoji: String) {
+        viewModelScope.launch {
+            repository.toggleReaction(
+                userId = currentUserId,
+                conversationId = conversationId,
+                messageId = message.id,
+                emoji = emoji,
+                transport = message.transport
+            ).onSuccess { updatedMap ->
+                if (message.transport == "BLUETOOTH" &&
+                    bluetoothConnectionState.value is BluetoothConnectionState.Connected
+                ) {
+                    val newEmoji = updatedMap[currentUserId].orEmpty()
+                    bluetoothManager.sendPacket(
+                        BluetoothWirePacket(
+                            kind = "REACTION",
+                            messageId = message.id,
+                            senderId = currentUserId,
+                            text = newEmoji
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun togglePinMessage(conversationId: String, messageId: String) {
+        viewModelScope.launch {
+            repository.togglePinMessage(currentUserId, conversationId, messageId)
+        }
+    }
+
+    fun clearLocalChatHistory(conversationId: String) {
+        viewModelScope.launch {
+            repository.clearLocalChatHistory(currentUserId, conversationId)
+            _statusBanner.value = "Riwayat pesan lokal dibersihkan"
         }
     }
 
     fun deleteMessage(conversationId: String, messageId: String) {
         viewModelScope.launch {
             repository.deleteMessage(conversationId, messageId)
+                .onSuccess {
+                    if (conversationId.startsWith("bt_") &&
+                        bluetoothConnectionState.value is BluetoothConnectionState.Connected
+                    ) {
+                        bluetoothManager.sendPacket(
+                            BluetoothWirePacket(
+                                kind = "DELETE",
+                                messageId = messageId,
+                                senderId = currentUserId
+                            )
+                        )
+                    }
+                }
                 .onFailure { e ->
                     _statusBanner.value = e.localizedMessage ?: "Gagal menghapus pesan"
                 }
@@ -493,6 +880,11 @@ class ExynosViewModel(
         return userProfile.value?.displayName?.takeIf { it.isNotBlank() }
             ?: Firebase.auth.currentUser?.displayName?.takeIf { it.isNotBlank() }
             ?: "Pengguna Exynos"
+    }
+
+    override fun onCleared() {
+        bluetoothManager.close()
+        super.onCleared()
     }
 
     private companion object {

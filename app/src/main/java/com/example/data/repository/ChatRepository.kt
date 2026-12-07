@@ -1,6 +1,10 @@
 package com.example.data.repository
 
 import android.content.Context
+import com.example.data.local.ExynosLocalDatabase
+import com.example.data.local.LocalChatDao
+import com.example.data.local.LocalConversationEntity
+import com.example.data.local.LocalMessageEntity
 import com.example.data.model.ChatMessage
 import com.example.data.model.Conversation
 import com.example.data.model.UserHandle
@@ -28,17 +32,21 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.tasks.await
+import org.json.JSONObject
 import java.security.SecureRandom
+import java.util.Date
 
 data class ServerLoadMetrics(
     val firestoreReads: Long = 0L,
     val cacheHits: Long = 0L,
     val firestoreWrites: Long = 0L,
     val skippedSyncOps: Long = 0L,
-    val blockedBurstWrites: Long = 0L
+    val blockedBurstWrites: Long = 0L,
+    val relayClearedCount: Long = 0L
 )
 
 data class MessagePage(
@@ -49,15 +57,23 @@ data class MessagePage(
 
 class ChatRepository(
     private val db: FirebaseFirestore,
+    private val localDao: LocalChatDao? = null,
     private val auth: FirebaseAuth = Firebase.auth
 ) {
-    constructor(context: Context) : this(FirestoreProvider.getInstance(context))
+    constructor(context: Context) : this(
+        db = FirestoreProvider.getInstance(context),
+        localDao = ExynosLocalDatabase.getInstance(context).localChatDao()
+    )
 
     private val _serverLoadMetrics = MutableStateFlow(ServerLoadMetrics())
     val serverLoadMetrics: StateFlow<ServerLoadMetrics> = _serverLoadMetrics.asStateFlow()
 
     fun recordBlockedBurstWrite() {
         _serverLoadMetrics.update { it.copy(blockedBurstWrites = it.blockedBurstWrites + 1L) }
+    }
+
+    private fun recordRelayCleared(count: Long = 1L) {
+        _serverLoadMetrics.update { it.copy(relayClearedCount = it.relayClearedCount + count) }
     }
 
     private fun recordSnapshotRead(isFromCache: Boolean, docCount: Int) {
@@ -90,6 +106,142 @@ class ChatRepository(
         return "exy_$suffix"
     }
 
+    fun observeLocalConversations(userId: String): Flow<List<Conversation>> {
+        val dao = localDao ?: return flowOf(emptyList())
+        return dao.observeConversations(userId).map { list ->
+            list.map { it.toConversation() }
+        }
+    }
+
+    fun observeLocalMessages(userId: String, conversationId: String): Flow<List<ChatMessage>> {
+        val dao = localDao ?: return flowOf(emptyList())
+        return dao.observeMessages(userId, conversationId).map { list ->
+            list.map { it.toChatMessage() }
+        }
+    }
+
+    fun observeRelayClearedLocalCount(userId: String): Flow<Int> {
+        val dao = localDao ?: return flowOf(0)
+        return dao.observeServerClearedCount(userId)
+    }
+
+    suspend fun markConversationRead(userId: String, conversationId: String) {
+        localDao?.resetUnread(userId, conversationId)
+    }
+
+    suspend fun ensureBluetoothConversation(
+        userId: String,
+        peerUid: String,
+        peerName: String,
+        deviceAddress: String,
+        previewText: String? = null
+    ): String {
+        val convId = btConversationId(deviceAddress)
+        val dao = localDao ?: return convId
+        val existing = dao.getConversation(userId, convId)
+        val nowMs = System.currentTimeMillis()
+        val safePeerName = peerName.trim().ifBlank { "Perangkat Bluetooth" }.take(60)
+        val updatedMembers = linkedMapOf<String, String>().apply {
+            put(userId, "Saya")
+            if (peerUid.isNotBlank()) put(peerUid, safePeerName)
+        }
+        val uidsList = updatedMembers.keys.toList()
+        val conv = Conversation(
+            id = convId,
+            type = "BLUETOOTH",
+            title = safePeerName,
+            description = "Terhubung langsung via Bluetooth P2P ($deviceAddress)",
+            creatorId = userId,
+            memberUids = uidsList,
+            memberNames = updatedMembers,
+            lastMessageText = previewText ?: existing?.lastMessageText ?: "Terhubung via Bluetooth P2P • Tanpa Server",
+            lastMessageSenderId = existing?.lastMessageSenderId ?: userId,
+            lastMessageType = existing?.lastMessageType ?: "SYSTEM",
+            unreadCount = existing?.unreadCount ?: 0,
+            bluetoothAddress = deviceAddress,
+            lastMessageAt = Timestamp(Date(existing?.lastMessageAtMillis?.takeIf { it > 0L } ?: nowMs)),
+            createdAt = Timestamp(Date(existing?.createdAtMillis?.takeIf { it > 0L } ?: nowMs)),
+            updatedAt = Timestamp(Date(nowMs))
+        )
+        dao.upsertConversation(
+            LocalConversationEntity.fromConversation(
+                ownerUid = userId,
+                conv = conv,
+                unreadCount = existing?.unreadCount ?: 0,
+                bluetoothAddress = deviceAddress
+            )
+        )
+        return convId
+    }
+
+    suspend fun saveBluetoothConversationAndMessage(
+        userId: String,
+        peerUid: String,
+        peerName: String,
+        deviceAddress: String,
+        message: ChatMessage,
+        isIncoming: Boolean,
+        isActiveChat: Boolean
+    ): String {
+        val convId = btConversationId(deviceAddress)
+        val dao = localDao ?: return convId
+        val existing = dao.getConversation(userId, convId)
+        val nowMs = message.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+        val safePeerName = peerName.trim().ifBlank { existing?.title ?: "Perangkat Bluetooth" }.take(60)
+        val unread = when {
+            !isIncoming || isActiveChat -> 0
+            else -> (existing?.unreadCount ?: 0) + 1
+        }
+        val preview = when (message.type) {
+            "IMAGE" -> if (message.text.isNotBlank()) "📷 ${message.text}" else "📷 Foto Bluetooth"
+            else -> message.text
+        }.take(160)
+
+        val fixedMessage = message.copy(
+            conversationId = convId,
+            transport = "BLUETOOTH",
+            serverCleared = true
+        )
+        dao.upsertMessage(
+            LocalMessageEntity.fromChatMessage(
+                ownerUid = userId,
+                msg = fixedMessage,
+                transport = "BLUETOOTH",
+                serverCleared = true
+            )
+        )
+
+        val conv = Conversation(
+            id = convId,
+            type = "BLUETOOTH",
+            title = safePeerName,
+            description = "Bluetooth P2P • $deviceAddress",
+            creatorId = userId,
+            memberUids = listOfNotNull(userId, peerUid.takeIf { it.isNotBlank() }),
+            memberNames = buildMap {
+                put(userId, "Saya")
+                if (peerUid.isNotBlank()) put(peerUid, safePeerName)
+            },
+            lastMessageText = preview,
+            lastMessageSenderId = fixedMessage.senderId,
+            lastMessageType = fixedMessage.type,
+            unreadCount = unread,
+            bluetoothAddress = deviceAddress,
+            lastMessageAt = Timestamp(Date(nowMs)),
+            createdAt = Timestamp(Date(existing?.createdAtMillis?.takeIf { it > 0L } ?: nowMs)),
+            updatedAt = Timestamp(Date(nowMs))
+        )
+        dao.upsertConversation(
+            LocalConversationEntity.fromConversation(
+                ownerUid = userId,
+                conv = conv,
+                unreadCount = unread,
+                bluetoothAddress = deviceAddress
+            )
+        )
+        return convId
+    }
+
     suspend fun ensureUserSignedInProfile(
         user: FirebaseUser,
         fcmToken: String?,
@@ -106,7 +258,6 @@ class ChatRepository(
             val cleanEmail = user.email?.take(120)
             val cleanToken = fcmToken?.takeIf { it.isNotBlank() }?.take(512)
 
-            // Skip redundant startup reads/writes if profile fingerprint is unchanged
             val syncKey = "$uid|$displayName|${cleanToken.orEmpty()}"
             if (syncKey == lastSyncedProfileKey) {
                 _serverLoadMetrics.update { it.copy(skippedSyncOps = it.skippedSyncOps + 4L) }
@@ -416,20 +567,52 @@ class ChatRepository(
         )
     }
 
-    fun observeConversations(userId: String, maxItems: Long = 20L): Flow<List<Conversation>> = flow {
+    /**
+     * Syncs relay conversations from Firestore into Room Local Vault (never overwriting Bluetooth chats).
+     */
+    fun observeConversations(
+        userId: String,
+        maxItems: Long = 100L,
+        activeConversationIdProvider: () -> String? = { null }
+    ): Flow<List<Conversation>> = flow {
         require(userId.isNotBlank()) { "User ID must not be blank" }
         val path = "conversations"
         emitAll(
             db.collection(path)
                 .whereArrayContains("memberUids", userId)
-                .limit(maxItems.coerceIn(5L, 30L))
+                .limit(maxItems.coerceIn(20L, 150L))
                 .snapshots()
                 .map { snapshot ->
                     recordSnapshotRead(snapshot.metadata.isFromCache, snapshot.size())
-                    snapshot.toObjects(
+                    val remoteList = snapshot.toObjects(
                         Conversation::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                     ).sortedByDescending { it.lastMessageAt ?: it.updatedAt ?: Timestamp(0, 0) }
+
+                    val dao = localDao
+                    if (dao != null) {
+                        val activeId = activeConversationIdProvider()
+                        val entities = remoteList.map { conv ->
+                            val existing = dao.getConversation(userId, conv.id)
+                            val remoteMs = conv.lastMessageAt?.toDate()?.time ?: 0L
+                            val prevMs = existing?.lastMessageAtMillis ?: 0L
+                            val unread = when {
+                                conv.id == activeId -> 0
+                                existing == null -> if (conv.lastMessageSenderId != userId && conv.lastMessageSenderId.isNotBlank()) 1 else 0
+                                remoteMs > prevMs && conv.lastMessageSenderId != userId -> existing.unreadCount + 1
+                                else -> existing.unreadCount
+                            }
+                            LocalConversationEntity.fromConversation(
+                                ownerUid = userId,
+                                conv = conv,
+                                unreadCount = unread
+                            )
+                        }
+                        if (entities.isNotEmpty()) {
+                            dao.upsertConversations(entities)
+                        }
+                    }
+                    remoteList
                 }
                 .catch { error ->
                     val firestoreError = generateSequence(error) { it.cause }
@@ -445,29 +628,128 @@ class ChatRepository(
         )
     }
 
-    fun observeMessages(conversationId: String, pageSize: Long = 15L): Flow<MessagePage> = flow {
-        val uid = requireUserId()
+    /**
+     * Store-and-Forward Relay consumer:
+     * 1. Listens to Firestore transit messages in the conversation.
+     * 2. Downloads every new message (text & compressed WebP image) into local Room vault.
+     * 3. Immediately deletes the message from Firestore once downloaded by recipient (or all group members).
+     * 4. Marks sender's local copies as serverCleared = true once removed from Firestore relay.
+     */
+    fun syncAndConsumeRelayMessages(
+        userId: String,
+        conversationId: String,
+        memberUids: List<String>
+    ): Flow<Int> = flow {
         require(conversationId.isNotBlank()) { "Conversation ID must not be blank" }
-        val safePageSize = pageSize.coerceIn(5L, 40L)
         val path = "conversations/$conversationId/messages"
         emitAll(
             db.collection("conversations")
                 .document(conversationId)
                 .collection("messages")
-                .orderBy("createdAt", Query.Direction.DESCENDING)
-                .limit(safePageSize)
+                .orderBy("createdAt", Query.Direction.ASCENDING)
+                .limit(100L)
                 .snapshots()
                 .map { snapshot ->
                     recordSnapshotRead(snapshot.metadata.isFromCache, snapshot.size())
-                    val items = snapshot.toObjects(
-                        ChatMessage::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    )
-                    MessagePage(
-                        messages = items,
-                        oldestSnapshot = snapshot.documents.lastOrNull(),
-                        hasMore = snapshot.documents.size >= safePageSize.toInt()
-                    )
+                    val dao = localDao
+                    var processedCount = 0
+                    val activeRelayIds = HashSet<String>(snapshot.documents.size)
+
+                    for (doc in snapshot.documents) {
+                        val msg = doc.toObject(
+                            ChatMessage::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        ) ?: continue
+                        activeRelayIds.add(msg.id)
+
+                        val existingLocal = dao?.getMessage(userId, msg.id)
+                        val mergedReactions = if (msg.reactions.isNotEmpty()) {
+                            msg.reactions
+                        } else {
+                            existingLocal?.toChatMessage()?.reactions ?: emptyMap()
+                        }
+
+                        var isClearedNow = existingLocal?.serverCleared ?: false
+
+                        // Recipient downloads to Room and clears from server relay
+                        if (msg.senderId != userId) {
+                            val entity = LocalMessageEntity.fromChatMessage(
+                                ownerUid = userId,
+                                msg = msg.copy(reactions = mergedReactions),
+                                transport = "RELAY",
+                                serverCleared = isClearedNow,
+                                pinnedLocally = existingLocal?.pinnedLocally ?: false
+                            )
+                            dao?.upsertMessage(entity)
+                            processedCount++
+
+                            val targetCount = memberUids.size.coerceAtLeast(2)
+                            if (targetCount <= 2) {
+                                // 1-on-1 DM: recipient got it, delete from server relay now!
+                                val deleted = runCatching {
+                                    doc.reference.delete().await()
+                                }.isSuccess
+                                if (deleted) {
+                                    recordWrite()
+                                    recordRelayCleared()
+                                    isClearedNow = true
+                                    dao?.markServerCleared(userId, msg.id)
+                                }
+                            } else {
+                                // Group chat: record downloadedBy and delete once all members downloaded
+                                val updatedDownloaded = (msg.downloadedBy + userId).distinct()
+                                if (userId !in msg.downloadedBy) {
+                                    runCatching {
+                                        doc.reference.update(
+                                            "downloadedBy",
+                                            FieldValue.arrayUnion(userId)
+                                        ).await()
+                                        recordWrite()
+                                    }
+                                }
+                                if (updatedDownloaded.size >= targetCount) {
+                                    val deleted = runCatching {
+                                        doc.reference.delete().await()
+                                    }.isSuccess
+                                    if (deleted) {
+                                        recordWrite()
+                                        recordRelayCleared()
+                                        isClearedNow = true
+                                        dao?.markServerCleared(userId, msg.id)
+                                    }
+                                }
+                            }
+                        } else if (dao != null) {
+                            // Own message still in relay — sync reactions/downloadedBy while preserving local pin
+                            val entity = LocalMessageEntity.fromChatMessage(
+                                ownerUid = userId,
+                                msg = msg.copy(reactions = mergedReactions),
+                                transport = "RELAY",
+                                serverCleared = isClearedNow,
+                                pinnedLocally = existingLocal?.pinnedLocally ?: false
+                            )
+                            dao.upsertMessage(entity)
+                        }
+                    }
+
+                    // If authoritative server snapshot no longer contains an outgoing relay message,
+                    // it means the recipient downloaded & cleared it from the server relay!
+                    if (!snapshot.metadata.isFromCache && dao != null) {
+                        val cutoff = System.currentTimeMillis() - 4_000L
+                        val locals = dao.getMessagesSnapshot(userId, conversationId)
+                        locals.forEach { local ->
+                            if (local.senderId == userId &&
+                                local.transport == "RELAY" &&
+                                !local.serverCleared &&
+                                local.createdAtMillis < cutoff &&
+                                local.id !in activeRelayIds
+                            ) {
+                                dao.markServerCleared(userId, local.id)
+                                recordRelayCleared()
+                            }
+                        }
+                    }
+                    processedCount
                 }
                 .catch { error ->
                     val firestoreError = generateSequence(error) { it.cause }
@@ -475,49 +757,12 @@ class ChatRepository(
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
                     val exceptionToLog = firestoreError ?: (error as? Exception)
-                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                    if (exceptionToLog != null && auth.currentUser?.uid == userId) {
                         handleFirestoreError(exceptionToLog, OperationType.LIST, path)
                     }
                     throw error
                 }
         )
-    }
-
-    suspend fun loadOlderMessages(
-        conversationId: String,
-        cursor: DocumentSnapshot,
-        pageSize: Long = 20L
-    ): Result<MessagePage> {
-        val path = "conversations/$conversationId/messages"
-        return try {
-            requireUserId()
-            val safePageSize = pageSize.coerceIn(5L, 30L)
-            val snapshot = db.collection("conversations")
-                .document(conversationId)
-                .collection("messages")
-                .orderBy("createdAt", Query.Direction.DESCENDING)
-                .startAfter(cursor)
-                .limit(safePageSize)
-                .get()
-                .await()
-            recordSnapshotRead(snapshot.metadata.isFromCache, snapshot.size())
-            val items = snapshot.toObjects(
-                ChatMessage::class.java,
-                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-            )
-            Result.success(
-                MessagePage(
-                    messages = items,
-                    oldestSnapshot = snapshot.documents.lastOrNull(),
-                    hasMore = snapshot.documents.size >= safePageSize.toInt()
-                )
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.LIST, path)
-            Result.failure(e)
-        }
     }
 
     suspend fun lookupHandle(rawHandle: String): Result<UserHandle> {
@@ -762,23 +1007,58 @@ class ChatRepository(
     suspend fun sendTextMessage(
         conversationId: String,
         senderName: String,
-        text: String
+        text: String,
+        replyTo: ChatMessage? = null
     ): Result<Unit> {
-        val cleanText = text.trim().take(1000)
+        val cleanText = text.trim().take(4000)
         if (cleanText.isEmpty()) return Result.failure(IllegalArgumentException("Pesan tidak boleh kosong"))
         val convRef = db.collection("conversations").document(conversationId)
         val msgRef = convRef.collection("messages").document()
         return try {
             val uid = requireUserId()
             val safeSender = senderName.trim().ifBlank { "Saya" }.take(60)
-            val msgPayload = mapOf(
-                "conversationId" to conversationId,
-                "senderId" to uid,
-                "senderName" to safeSender,
-                "type" to "TEXT",
-                "text" to cleanText,
-                "createdAt" to FieldValue.serverTimestamp()
+            val nowMs = System.currentTimeMillis()
+            val replyPreview = replyTo?.let {
+                if (it.type == "IMAGE" && it.text.isBlank()) "📷 Foto" else it.text
+            }?.take(120)
+
+            val localMsg = ChatMessage(
+                id = msgRef.id,
+                conversationId = conversationId,
+                senderId = uid,
+                senderName = safeSender,
+                type = "TEXT",
+                text = cleanText,
+                replyToId = replyTo?.id,
+                replyToSender = replyTo?.senderName,
+                replyToText = replyPreview,
+                downloadedBy = listOf(uid),
+                transport = "RELAY",
+                serverCleared = false,
+                createdAt = Timestamp(Date(nowMs))
             )
+            localDao?.upsertMessage(
+                LocalMessageEntity.fromChatMessage(
+                    ownerUid = uid,
+                    msg = localMsg,
+                    transport = "RELAY",
+                    serverCleared = false
+                )
+            )
+
+            val msgPayload = buildMap<String, Any> {
+                put("conversationId", conversationId)
+                put("senderId", uid)
+                put("senderName", safeSender)
+                put("type", "TEXT")
+                put("text", cleanText)
+                put("downloadedBy", listOf(uid))
+                put("reactions", emptyMap<String, String>())
+                put("createdAt", FieldValue.serverTimestamp())
+                replyTo?.id?.takeIf { it.isNotBlank() }?.let { put("replyToId", it) }
+                replyTo?.senderName?.takeIf { it.isNotBlank() }?.let { put("replyToSender", it.take(60)) }
+                replyPreview?.takeIf { it.isNotBlank() }?.let { put("replyToText", it) }
+            }
             val convUpdate = mapOf(
                 "lastMessageText" to cleanText.take(160),
                 "lastMessageSenderId" to uid,
@@ -804,7 +1084,8 @@ class ChatRepository(
         conversationId: String,
         senderName: String,
         caption: String,
-        compressed: CompressedImageResult
+        compressed: CompressedImageResult,
+        replyTo: ChatMessage? = null
     ): Result<Unit> {
         val convRef = db.collection("conversations").document(conversationId)
         val msgRef = convRef.collection("messages").document()
@@ -814,26 +1095,64 @@ class ChatRepository(
                 "Ukuran gambar hasil kompresi melebihi batas kuota hemat."
             }
             val safeSender = senderName.trim().ifBlank { "Saya" }.take(60)
-            val cleanCaption = caption.trim().take(1000)
+            val cleanCaption = caption.trim().take(2000)
             val previewText = if (cleanCaption.isNotEmpty()) {
                 "📷 $cleanCaption"
             } else {
                 "📷 Foto (${compressed.compressedKbLabel})"
             }.take(160)
+            val replyPreview = replyTo?.let {
+                if (it.type == "IMAGE" && it.text.isBlank()) "📷 Foto" else it.text
+            }?.take(120)
+            val nowMs = System.currentTimeMillis()
 
-            val msgPayload = mapOf(
-                "conversationId" to conversationId,
-                "senderId" to uid,
-                "senderName" to safeSender,
-                "type" to "IMAGE",
-                "text" to cleanCaption,
-                "imageData" to compressed.base64Data,
-                "imageWidth" to compressed.width.toLong(),
-                "imageHeight" to compressed.height.toLong(),
-                "originalBytes" to compressed.originalBytes,
-                "compressedBytes" to compressed.compressedBytes.toLong(),
-                "createdAt" to FieldValue.serverTimestamp()
+            val localMsg = ChatMessage(
+                id = msgRef.id,
+                conversationId = conversationId,
+                senderId = uid,
+                senderName = safeSender,
+                type = "IMAGE",
+                text = cleanCaption,
+                imageData = compressed.base64Data,
+                imageWidth = compressed.width.toLong(),
+                imageHeight = compressed.height.toLong(),
+                originalBytes = compressed.originalBytes,
+                compressedBytes = compressed.compressedBytes.toLong(),
+                replyToId = replyTo?.id,
+                replyToSender = replyTo?.senderName,
+                replyToText = replyPreview,
+                downloadedBy = listOf(uid),
+                transport = "RELAY",
+                serverCleared = false,
+                createdAt = Timestamp(Date(nowMs))
             )
+            localDao?.upsertMessage(
+                LocalMessageEntity.fromChatMessage(
+                    ownerUid = uid,
+                    msg = localMsg,
+                    transport = "RELAY",
+                    serverCleared = false
+                )
+            )
+
+            val msgPayload = buildMap<String, Any> {
+                put("conversationId", conversationId)
+                put("senderId", uid)
+                put("senderName", safeSender)
+                put("type", "IMAGE")
+                put("text", cleanCaption)
+                put("imageData", compressed.base64Data)
+                put("imageWidth", compressed.width.toLong())
+                put("imageHeight", compressed.height.toLong())
+                put("originalBytes", compressed.originalBytes)
+                put("compressedBytes", compressed.compressedBytes.toLong())
+                put("downloadedBy", listOf(uid))
+                put("reactions", emptyMap<String, String>())
+                put("createdAt", FieldValue.serverTimestamp())
+                replyTo?.id?.takeIf { it.isNotBlank() }?.let { put("replyToId", it) }
+                replyTo?.senderName?.takeIf { it.isNotBlank() }?.let { put("replyToSender", it.take(60)) }
+                replyPreview?.takeIf { it.isNotBlank() }?.let { put("replyToText", it) }
+            }
             val convUpdate = mapOf(
                 "lastMessageText" to previewText,
                 "lastMessageSenderId" to uid,
@@ -855,17 +1174,105 @@ class ChatRepository(
         }
     }
 
+    suspend fun toggleReaction(
+        userId: String,
+        conversationId: String,
+        messageId: String,
+        emoji: String,
+        transport: String
+    ): Result<Map<String, String>> {
+        return try {
+            val dao = localDao
+            val currentLocal = dao?.getMessage(userId, messageId)?.toChatMessage()
+            val updatedMap = LinkedHashMap<String, String>(currentLocal?.reactions ?: emptyMap())
+            val removing = updatedMap[userId] == emoji
+            if (removing) {
+                updatedMap.remove(userId)
+            } else {
+                updatedMap[userId] = emoji
+            }
+
+            if (dao != null) {
+                val json = JSONObject().apply {
+                    updatedMap.forEach { (k, v) -> put(k, v) }
+                }.toString()
+                dao.updateReactionsJson(userId, messageId, json)
+            }
+
+            if (transport == "RELAY" && !conversationId.startsWith("bt_")) {
+                runCatching {
+                    val value: Any = if (removing) FieldValue.delete() else emoji
+                    db.collection("conversations")
+                        .document(conversationId)
+                        .collection("messages")
+                        .document(messageId)
+                        .update("reactions.$userId", value)
+                        .await()
+                    recordWrite()
+                }
+            }
+            Result.success(updatedMap)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun applyRemoteReaction(
+        ownerUid: String,
+        messageId: String,
+        reactorUid: String,
+        emoji: String
+    ) {
+        val dao = localDao ?: return
+        val currentLocal = dao.getMessage(ownerUid, messageId)?.toChatMessage() ?: return
+        val updatedMap = LinkedHashMap<String, String>(currentLocal.reactions)
+        if (emoji.isBlank()) {
+            updatedMap.remove(reactorUid)
+        } else {
+            updatedMap[reactorUid] = emoji
+        }
+        val json = JSONObject().apply {
+            updatedMap.forEach { (k, v) -> put(k, v) }
+        }.toString()
+        dao.updateReactionsJson(ownerUid, messageId, json)
+    }
+
+    suspend fun togglePinMessage(
+        userId: String,
+        conversationId: String,
+        messageId: String
+    ) {
+        val dao = localDao ?: return
+        val existing = dao.getMessage(userId, messageId) ?: return
+        val newPin = !existing.pinnedLocally
+        dao.clearPinnedInConversation(userId, conversationId)
+        if (newPin) {
+            dao.setPinned(userId, messageId, true)
+        }
+    }
+
+    suspend fun clearLocalChatHistory(userId: String, conversationId: String) {
+        localDao?.clearConversationMessages(userId, conversationId)
+    }
+
     suspend fun deleteMessage(conversationId: String, messageId: String): Result<Unit> {
         val path = "conversations/$conversationId/messages/$messageId"
         return try {
-            requireUserId()
-            db.collection("conversations")
-                .document(conversationId)
-                .collection("messages")
-                .document(messageId)
-                .delete()
-                .await()
-            recordWrite()
+            val uid = requireUserId()
+            localDao?.deleteMessage(uid, messageId)
+            if (!conversationId.startsWith("bt_")) {
+                runCatching {
+                    db.collection("conversations")
+                        .document(conversationId)
+                        .collection("messages")
+                        .document(messageId)
+                        .delete()
+                        .await()
+                    recordWrite()
+                }
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -882,6 +1289,13 @@ class ChatRepository(
             repeat(6) {
                 append(chars[random.nextInt(chars.length)])
             }
+        }
+    }
+
+    companion object {
+        fun btConversationId(deviceAddress: String): String {
+            val clean = deviceAddress.uppercase().replace(":", "").replace("-", "")
+            return "bt_$clean"
         }
     }
 }

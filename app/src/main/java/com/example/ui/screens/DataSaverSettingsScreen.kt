@@ -459,11 +459,7 @@ fun DataSaverSettingsScreen(
                     }
 
                     Text(
-                        text = if (settings.lowServerLoadMode) {
-                            "Mode Hemat Server aktif: batas 15 pesan awal & 20 obrolan per listener."
-                        } else {
-                            "Mode Standar aktif: batas 25 pesan awal & 30 obrolan per listener."
-                        },
+                        text = "Arsitektur Relay Penengah: pesan & gambar disimpan di Room lokal lalu otomatis dihapus dari server setelah diterima.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.secondary
                     )
@@ -483,7 +479,7 @@ fun DataSaverSettingsScreen(
                             ServerMetricStat(label = "Baca", value = serverLoadMetrics.firestoreReads.toString())
                             ServerMetricStat(label = "Tulis", value = serverLoadMetrics.firestoreWrites.toString())
                             ServerMetricStat(label = "Skip", value = serverLoadMetrics.skippedSyncOps.toString())
-                            ServerMetricStat(label = "Blokir", value = serverLoadMetrics.blockedBurstWrites.toString())
+                            ServerMetricStat(label = "Dihapus", value = serverLoadMetrics.relayClearedCount.toString())
                         }
                     }
                 }

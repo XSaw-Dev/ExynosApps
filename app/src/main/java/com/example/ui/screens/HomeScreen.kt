@@ -1,8 +1,23 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -10,7 +25,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,17 +34,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DataSaverOn
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DataSaverOff
@@ -42,11 +61,13 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -66,6 +87,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -77,8 +99,11 @@ import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.bluetooth.BluetoothConnectionState
 import com.example.data.model.Conversation
+import com.example.data.model.TransportMode
 import com.example.data.model.UiState
+import com.example.data.repository.ChatRepository
 import com.example.ui.auth.signOut
 import com.example.ui.viewmodel.ExynosViewModel
 import com.example.util.formatBytes
@@ -91,8 +116,9 @@ import java.util.Locale
 
 private enum class ChatFilter(val label: String) {
     ALL("Semua"),
+    DIRECT("Pribadi"),
     GROUP("Grup"),
-    DIRECT("Pribadi")
+    BLUETOOTH("Bluetooth")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -114,10 +140,22 @@ fun ExynosHomeScreen(
     val pendingCompressedImage by viewModel.pendingCompressedImage.collectAsStateWithLifecycle()
     val isCompressingImage by viewModel.isCompressingImage.collectAsStateWithLifecycle()
     val isSendingMessage by viewModel.isSendingMessage.collectAsStateWithLifecycle()
-    val hasMoreOlderMessages by viewModel.hasMoreOlderMessages.collectAsStateWithLifecycle()
-    val isLoadingOlderMessages by viewModel.isLoadingOlderMessages.collectAsStateWithLifecycle()
     val serverLoadMetrics by viewModel.serverLoadMetrics.collectAsStateWithLifecycle()
+    val relayClearedLocalCount by viewModel.relayClearedLocalCount.collectAsStateWithLifecycle()
     val isSavingProfile by viewModel.isSavingProfile.collectAsStateWithLifecycle()
+
+    val transportMode by viewModel.transportMode.collectAsStateWithLifecycle()
+    val replyingTo by viewModel.replyingTo.collectAsStateWithLifecycle()
+    val chatSearchQuery by viewModel.chatSearchQuery.collectAsStateWithLifecycle()
+    val inChatSearchQuery by viewModel.inChatSearchQuery.collectAsStateWithLifecycle()
+    val bluetoothPeerTyping by viewModel.bluetoothPeerTyping.collectAsStateWithLifecycle()
+
+    val btConnectionState by viewModel.bluetoothConnectionState.collectAsStateWithLifecycle()
+    val btSupported by viewModel.bluetoothSupported.collectAsStateWithLifecycle()
+    val btEnabled by viewModel.bluetoothEnabled.collectAsStateWithLifecycle()
+    val isBtScanning by viewModel.isBluetoothScanning.collectAsStateWithLifecycle()
+    val pairedBtDevices by viewModel.pairedBluetoothDevices.collectAsStateWithLifecycle()
+    val discoveredBtDevices by viewModel.discoveredBluetoothDevices.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
@@ -126,6 +164,7 @@ fun ExynosHomeScreen(
     var showDirectChatDialog by remember { mutableStateOf(false) }
     var showCreateGroupDialog by remember { mutableStateOf(false) }
     var showJoinGroupDialog by remember { mutableStateOf(false) }
+    var showBluetoothSheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(initialConversationId) {
         if (!initialConversationId.isNullOrBlank()) {
@@ -147,27 +186,35 @@ fun ExynosHomeScreen(
     val knownContacts = remember(conversationsList, viewModel.currentUserId) {
         buildMap {
             conversationsList.forEach { conv ->
-                conv.memberNames.forEach { (uid, name) ->
-                    if (uid != viewModel.currentUserId && name.isNotBlank()) {
-                        put(uid, name)
+                if (conv.type != "BLUETOOTH") {
+                    conv.memberNames.forEach { (uid, name) ->
+                        if (uid != viewModel.currentUserId && name.isNotBlank()) {
+                            put(uid, name)
+                        }
                     }
                 }
             }
         }
     }
 
-    val filteredConversations = remember(conversationsList, chatFilter) {
-        when (chatFilter) {
+    val filteredConversations = remember(conversationsList, chatFilter, chatSearchQuery, viewModel.currentUserId) {
+        val byType = when (chatFilter) {
             ChatFilter.ALL -> conversationsList
             ChatFilter.GROUP -> conversationsList.filter { it.type == "GROUP" }
             ChatFilter.DIRECT -> conversationsList.filter { it.type == "DIRECT" }
+            ChatFilter.BLUETOOTH -> conversationsList.filter { it.type == "BLUETOOTH" }
+        }
+        val q = chatSearchQuery.trim().lowercase()
+        if (q.isEmpty()) byType
+        else byType.filter { conv ->
+            conv.displayTitle(viewModel.currentUserId).lowercase().contains(q) ||
+                conv.lastMessageText.lowercase().contains(q)
         }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isExpandedLayout = maxWidth >= 600.dp
 
-        // On compact screens, opening a chat room displays ChatRoomScreen full-screen
         if (!isExpandedLayout && activeConversation != null) {
             ChatRoomScreen(
                 conversation = activeConversation,
@@ -178,20 +225,33 @@ fun ExynosHomeScreen(
                 isSendingMessage = isSendingMessage,
                 tapToLoadImages = settings.tapToLoadImages,
                 showBackButton = true,
+                transportMode = transportMode,
+                replyingTo = replyingTo,
+                inChatSearchQuery = inChatSearchQuery,
+                bluetoothPeerTyping = bluetoothPeerTyping,
                 onBack = { viewModel.selectConversation(null) },
                 onPickImageUri = { uri -> viewModel.prepareCompressedImage(uri) },
                 onClearPendingImage = { viewModel.clearPendingImage() },
                 onSendMessage = { text -> viewModel.sendMessage(activeConversation.id, text) },
+                onReplyMessage = viewModel::setReplyTarget,
+                onClearReply = viewModel::clearReplyTarget,
+                onToggleReaction = { msg, emoji ->
+                    viewModel.toggleReaction(activeConversation.id, msg, emoji)
+                },
+                onTogglePinMessage = { msgId ->
+                    viewModel.togglePinMessage(activeConversation.id, msgId)
+                },
                 onDeleteMessage = { msgId -> viewModel.deleteMessage(activeConversation.id, msgId) },
+                onClearLocalHistory = { viewModel.clearLocalChatHistory(activeConversation.id) },
+                onInChatSearchChanged = viewModel::setInChatSearchQuery,
+                onTypingChanged = viewModel::sendBluetoothTyping,
+                onOpenBluetoothSheet = { showBluetoothSheet = true },
                 onAddMemberByHandle = { handle -> viewModel.addMemberToGroup(activeConversation.id, handle) },
                 onLeaveGroup = {
                     viewModel.leaveGroup(activeConversation.id) {
                         viewModel.selectConversation(null)
                     }
                 },
-                hasMoreOlderMessages = hasMoreOlderMessages,
-                isLoadingOlderMessages = isLoadingOlderMessages,
-                onLoadOlderMessages = viewModel::loadOlderMessages,
                 statusBanner = statusBanner,
                 onClearBanner = viewModel::clearBanner
             )
@@ -278,38 +338,49 @@ fun ExynosHomeScreen(
                                             style = MaterialTheme.typography.titleLarge
                                         )
                                         Text(
-                                            text = if (selectedTab == 2) {
-                                                userProfile?.atUsername ?: "Profil Telegram • Tanpa Foto"
-                                            } else {
-                                                settings.compressionPreset.title
+                                            text = when {
+                                                selectedTab == 2 -> userProfile?.atUsername ?: "Profil Telegram • Tanpa Foto"
+                                                transportMode == TransportMode.BLUETOOTH_P2P -> "Mode Bluetooth P2P Aktif"
+                                                else -> "Relay Penengah • Tanpa Batas"
                                             },
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.secondary
+                                            color = if (transportMode == TransportMode.BLUETOOTH_P2P) {
+                                                MaterialTheme.colorScheme.secondary
+                                            } else {
+                                                MaterialTheme.colorScheme.primary
+                                            }
                                         )
                                     }
                                 }
                             },
                             actions = {
+                                BluetoothStatusPill(
+                                    connectionState = btConnectionState,
+                                    transportMode = transportMode,
+                                    onClick = { showBluetoothSheet = true }
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
                                 Surface(
                                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
                                     shape = RoundedCornerShape(50),
                                     modifier = Modifier
-                                        .padding(end = 12.dp)
+                                        .padding(end = 10.dp)
+                                        .clip(RoundedCornerShape(50))
                                         .clickable { selectedTab = 1 }
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Icon(
                                             imageVector = Icons.Filled.DataSaverOn,
                                             contentDescription = "Kuota dihemat",
                                             tint = MaterialTheme.colorScheme.secondary,
-                                            modifier = Modifier.size(15.dp)
+                                            modifier = Modifier.size(14.dp)
                                         )
                                         Spacer(modifier = Modifier.width(4.dp))
                                         Text(
-                                            text = "Hemat ${formatBytes(settings.savedBytes)}",
+                                            text = formatBytes(settings.savedBytes),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSecondaryContainer
                                         )
@@ -381,6 +452,24 @@ fun ExynosHomeScreen(
                                     onDismissRequest = { showFabMenu = false }
                                 ) {
                                     DropdownMenuItem(
+                                        text = { Text("Mode Bluetooth P2P (Offline)") },
+                                        leadingIcon = { Icon(Icons.Filled.BluetoothConnected, contentDescription = null) },
+                                        onClick = {
+                                            showFabMenu = false
+                                            showBluetoothSheet = true
+                                        },
+                                        modifier = Modifier.testTag("menu_bluetooth_p2p")
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Chat Baru (@username / ID)") },
+                                        leadingIcon = { Icon(Icons.Filled.PersonAdd, contentDescription = null) },
+                                        onClick = {
+                                            showFabMenu = false
+                                            showDirectChatDialog = true
+                                        },
+                                        modifier = Modifier.testTag("menu_direct_chat")
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text("Buat Grup Baru") },
                                         leadingIcon = { Icon(Icons.Filled.GroupAdd, contentDescription = null) },
                                         onClick = {
@@ -388,15 +477,6 @@ fun ExynosHomeScreen(
                                             showCreateGroupDialog = true
                                         },
                                         modifier = Modifier.testTag("menu_create_group")
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Chat Baru (Exynos ID)") },
-                                        leadingIcon = { Icon(Icons.Filled.PersonAdd, contentDescription = null) },
-                                        onClick = {
-                                            showFabMenu = false
-                                            showDirectChatDialog = true
-                                        },
-                                        modifier = Modifier.testTag("menu_direct_chat")
                                     )
                                     DropdownMenuItem(
                                         text = { Text("Gabung Grup via Kode") },
@@ -412,119 +492,150 @@ fun ExynosHomeScreen(
                         }
                     }
                 ) { innerPadding ->
-                    if (selectedTab == 1) {
-                        DataSaverSettingsScreen(
-                            userProfile = userProfile,
-                            fallbackHandle = "exy_${viewModel.currentUserId.filter { it.isLetterOrDigit() }.lowercase().take(8)}",
-                            settings = settings,
-                            serverLoadMetrics = serverLoadMetrics,
-                            onPresetSelected = viewModel::setCompressionPreset,
-                            onTapToLoadChanged = viewModel::setTapToLoadImages,
-                            onLowServerLoadChanged = viewModel::setLowServerLoadMode,
-                            onNotificationsChanged = viewModel::setNotificationsEnabled,
-                            onRefreshFcmToken = viewModel::refreshFcmToken,
-                            onSignOut = {
-                                viewModel.selectConversation(null)
-                                signOut(credentialManager, appScope)
-                            },
-                            modifier = Modifier.padding(innerPadding)
-                        )
-                    } else if (selectedTab == 2) {
-                        val firebaseUser = remember { Firebase.auth.currentUser }
-                        ProfileScreen(
-                            userProfile = userProfile,
-                            fallbackHandle = "exy_${viewModel.currentUserId.filter { it.isLetterOrDigit() }.lowercase().take(8)}",
-                            fallbackEmail = firebaseUser?.email,
-                            fallbackName = firebaseUser?.displayName,
-                            settings = settings,
-                            conversationCount = conversationsList.size,
-                            isSavingProfile = isSavingProfile,
-                            onToggleShowEmail = viewModel::setShowEmail,
-                            onSaveProfile = { displayName, username, bio, showEmail, onDone ->
-                                viewModel.saveTelegramProfile(
-                                    displayName = displayName,
-                                    username = username,
-                                    bio = bio,
-                                    showEmail = showEmail,
-                                    onSuccess = onDone
-                                )
-                            },
-                            onSignOut = {
-                                viewModel.selectConversation(null)
-                                signOut(credentialManager, appScope)
-                            },
-                            modifier = Modifier.padding(innerPadding)
-                        )
-                    } else {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(innerPadding)
-                        ) {
-                            ConversationListPane(
-                                conversationsState = conversationsState,
-                                filteredConversations = filteredConversations,
-                                currentUserId = viewModel.currentUserId,
-                                selectedConversationId = activeConversationId,
-                                chatFilter = chatFilter,
-                                onFilterChanged = { chatFilter = it },
-                                onConversationClicked = { conv -> viewModel.selectConversation(conv.id) },
-                                modifier = Modifier
-                                    .weight(if (isExpandedLayout) 0.42f else 1f)
-                                    .fillMaxHeight()
-                            )
-
-                            if (isExpandedLayout) {
-                                VerticalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
-                                Box(
-                                    modifier = Modifier
-                                        .weight(0.58f)
-                                        .fillMaxHeight()
-                                ) {
-                                    if (activeConversation != null) {
-                                        ChatRoomScreen(
-                                            conversation = activeConversation,
-                                            currentUserId = viewModel.currentUserId,
-                                            messagesState = activeMessagesState,
-                                            pendingCompressedImage = pendingCompressedImage,
-                                            isCompressingImage = isCompressingImage,
-                                            isSendingMessage = isSendingMessage,
-                                            tapToLoadImages = settings.tapToLoadImages,
-                                            showBackButton = false,
-                                            onBack = { viewModel.selectConversation(null) },
-                                            onPickImageUri = { uri -> viewModel.prepareCompressedImage(uri) },
-                                            onClearPendingImage = { viewModel.clearPendingImage() },
-                                            onSendMessage = { text -> viewModel.sendMessage(activeConversation.id, text) },
-                                            onDeleteMessage = { msgId -> viewModel.deleteMessage(activeConversation.id, msgId) },
-                                            onAddMemberByHandle = { handle -> viewModel.addMemberToGroup(activeConversation.id, handle) },
-                                            onLeaveGroup = {
-                                                viewModel.leaveGroup(activeConversation.id) {
-                                                    viewModel.selectConversation(null)
-                                                }
-                                            },
-                                            hasMoreOlderMessages = hasMoreOlderMessages,
-                                            isLoadingOlderMessages = isLoadingOlderMessages,
-                                            onLoadOlderMessages = viewModel::loadOlderMessages
+                    AnimatedContent(
+                        targetState = selectedTab,
+                        transitionSpec = {
+                            fadeIn(animationSpec = tween(220)) togetherWith fadeOut(animationSpec = tween(160))
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding),
+                        label = "tabTransition"
+                    ) { tab ->
+                        when (tab) {
+                            1 -> {
+                                DataSaverSettingsScreen(
+                                    userProfile = userProfile,
+                                    fallbackHandle = "exy_${viewModel.currentUserId.filter { it.isLetterOrDigit() }.lowercase().take(8)}",
+                                    settings = settings,
+                                    serverLoadMetrics = serverLoadMetrics.copy(
+                                        relayClearedCount = maxOf(
+                                            serverLoadMetrics.relayClearedCount,
+                                            relayClearedLocalCount.toLong()
                                         )
-                                    } else {
-                                        Column(
+                                    ),
+                                    onPresetSelected = viewModel::setCompressionPreset,
+                                    onTapToLoadChanged = viewModel::setTapToLoadImages,
+                                    onLowServerLoadChanged = viewModel::setLowServerLoadMode,
+                                    onNotificationsChanged = viewModel::setNotificationsEnabled,
+                                    onRefreshFcmToken = viewModel::refreshFcmToken,
+                                    onSignOut = {
+                                        viewModel.selectConversation(null)
+                                        signOut(credentialManager, appScope)
+                                    }
+                                )
+                            }
+                            2 -> {
+                                val firebaseUser = remember { Firebase.auth.currentUser }
+                                ProfileScreen(
+                                    userProfile = userProfile,
+                                    fallbackHandle = "exy_${viewModel.currentUserId.filter { it.isLetterOrDigit() }.lowercase().take(8)}",
+                                    fallbackEmail = firebaseUser?.email,
+                                    fallbackName = firebaseUser?.displayName,
+                                    settings = settings,
+                                    conversationCount = conversationsList.size,
+                                    isSavingProfile = isSavingProfile,
+                                    onToggleShowEmail = viewModel::setShowEmail,
+                                    onSaveProfile = { displayName, username, bio, showEmail, onDone ->
+                                        viewModel.saveTelegramProfile(
+                                            displayName = displayName,
+                                            username = username,
+                                            bio = bio,
+                                            showEmail = showEmail,
+                                            onSuccess = onDone
+                                        )
+                                    },
+                                    onSignOut = {
+                                        viewModel.selectConversation(null)
+                                        signOut(credentialManager, appScope)
+                                    }
+                                )
+                            }
+                            else -> {
+                                Row(modifier = Modifier.fillMaxSize()) {
+                                    ConversationListPane(
+                                        conversationsState = conversationsState,
+                                        filteredConversations = filteredConversations,
+                                        currentUserId = viewModel.currentUserId,
+                                        selectedConversationId = activeConversationId,
+                                        chatFilter = chatFilter,
+                                        searchQuery = chatSearchQuery,
+                                        bluetoothConnectionState = btConnectionState,
+                                        onSearchQueryChanged = viewModel::setChatSearchQuery,
+                                        onFilterChanged = { chatFilter = it },
+                                        onOpenBluetoothSheet = { showBluetoothSheet = true },
+                                        onConversationClicked = { conv -> viewModel.selectConversation(conv.id) },
+                                        modifier = Modifier
+                                            .weight(if (isExpandedLayout) 0.42f else 1f)
+                                            .fillMaxHeight()
+                                    )
+
+                                    if (isExpandedLayout) {
+                                        VerticalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                        Box(
                                             modifier = Modifier
-                                                .align(Alignment.Center)
-                                                .padding(24.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally
+                                                .weight(0.58f)
+                                                .fillMaxHeight()
                                         ) {
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Filled.Chat,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
-                                                modifier = Modifier.size(56.dp)
-                                            )
-                                            Spacer(modifier = Modifier.height(10.dp))
-                                            Text(
-                                                text = "Pilih obrolan atau buat grup baru",
-                                                style = MaterialTheme.typography.titleMedium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
+                                            if (activeConversation != null) {
+                                                ChatRoomScreen(
+                                                    conversation = activeConversation,
+                                                    currentUserId = viewModel.currentUserId,
+                                                    messagesState = activeMessagesState,
+                                                    pendingCompressedImage = pendingCompressedImage,
+                                                    isCompressingImage = isCompressingImage,
+                                                    isSendingMessage = isSendingMessage,
+                                                    tapToLoadImages = settings.tapToLoadImages,
+                                                    showBackButton = false,
+                                                    transportMode = transportMode,
+                                                    replyingTo = replyingTo,
+                                                    inChatSearchQuery = inChatSearchQuery,
+                                                    bluetoothPeerTyping = bluetoothPeerTyping,
+                                                    onBack = { viewModel.selectConversation(null) },
+                                                    onPickImageUri = { uri -> viewModel.prepareCompressedImage(uri) },
+                                                    onClearPendingImage = { viewModel.clearPendingImage() },
+                                                    onSendMessage = { text -> viewModel.sendMessage(activeConversation.id, text) },
+                                                    onReplyMessage = viewModel::setReplyTarget,
+                                                    onClearReply = viewModel::clearReplyTarget,
+                                                    onToggleReaction = { msg, emoji ->
+                                                        viewModel.toggleReaction(activeConversation.id, msg, emoji)
+                                                    },
+                                                    onTogglePinMessage = { msgId ->
+                                                        viewModel.togglePinMessage(activeConversation.id, msgId)
+                                                    },
+                                                    onDeleteMessage = { msgId -> viewModel.deleteMessage(activeConversation.id, msgId) },
+                                                    onClearLocalHistory = { viewModel.clearLocalChatHistory(activeConversation.id) },
+                                                    onInChatSearchChanged = viewModel::setInChatSearchQuery,
+                                                    onTypingChanged = viewModel::sendBluetoothTyping,
+                                                    onOpenBluetoothSheet = { showBluetoothSheet = true },
+                                                    onAddMemberByHandle = { handle -> viewModel.addMemberToGroup(activeConversation.id, handle) },
+                                                    onLeaveGroup = {
+                                                        viewModel.leaveGroup(activeConversation.id) {
+                                                            viewModel.selectConversation(null)
+                                                        }
+                                                    }
+                                                )
+                                            } else {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .align(Alignment.Center)
+                                                        .padding(24.dp),
+                                                    horizontalAlignment = Alignment.CenterHorizontally
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.AutoMirrored.Filled.Chat,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+                                                        modifier = Modifier.size(56.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.height(10.dp))
+                                                    Text(
+                                                        text = "Pilih obrolan, grup, atau sambungkan Bluetooth",
+                                                        style = MaterialTheme.typography.titleMedium,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -534,6 +645,31 @@ fun ExynosHomeScreen(
                 }
             }
         }
+    }
+
+    if (showBluetoothSheet) {
+        BluetoothSheet(
+            bluetoothManager = viewModel.bluetoothManager,
+            connectionState = btConnectionState,
+            bluetoothSupported = btSupported,
+            bluetoothEnabled = btEnabled,
+            isScanning = isBtScanning,
+            pairedDevices = pairedBtDevices,
+            discoveredDevices = discoveredBtDevices,
+            transportMode = transportMode,
+            onSelectTransportMode = viewModel::setTransportMode,
+            onPermissionsGranted = viewModel::onBluetoothPermissionsGranted,
+            onStartScan = viewModel::startBluetoothDiscovery,
+            onStopScan = viewModel::stopBluetoothDiscovery,
+            onRefreshPaired = viewModel::refreshBluetoothDevices,
+            onConnectDevice = viewModel::connectBluetoothDevice,
+            onOpenBluetoothChat = { addr ->
+                showBluetoothSheet = false
+                viewModel.selectConversation(ChatRepository.btConversationId(addr))
+            },
+            onDisconnect = viewModel::disconnectBluetooth,
+            onDismiss = { showBluetoothSheet = false }
+        )
     }
 
     if (showDirectChatDialog) {
@@ -575,21 +711,151 @@ fun ExynosHomeScreen(
 }
 
 @Composable
+private fun BluetoothStatusPill(
+    connectionState: BluetoothConnectionState,
+    transportMode: TransportMode,
+    onClick: () -> Unit
+) {
+    val isConnected = connectionState is BluetoothConnectionState.Connected
+    val pulseTransition = rememberInfiniteTransition(label = "bt_pill_pulse")
+    val pulseScale by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = if (isConnected) 1.06f else 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulseScale"
+    )
+    val pillColor by animateColorAsState(
+        targetValue = if (isConnected || transportMode == TransportMode.BLUETOOTH_P2P) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant
+        },
+        label = "pillColor"
+    )
+
+    Surface(
+        color = pillColor,
+        shape = RoundedCornerShape(50),
+        modifier = Modifier
+            .graphicsLayer {
+                scaleX = pulseScale
+                scaleY = pulseScale
+            }
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .testTag("bluetooth_status_pill")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = if (isConnected) Icons.Filled.BluetoothConnected else Icons.Filled.Bluetooth,
+                contentDescription = "Mode Bluetooth",
+                tint = if (isConnected) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = if (isConnected) "BT P2P" else "BT",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
+}
+
+@Composable
 private fun ConversationListPane(
     conversationsState: UiState<List<Conversation>>,
     filteredConversations: List<Conversation>,
     currentUserId: String,
     selectedConversationId: String?,
     chatFilter: ChatFilter,
+    searchQuery: String,
+    bluetoothConnectionState: BluetoothConnectionState,
+    onSearchQueryChanged: (String) -> Unit,
     onFilterChanged: (ChatFilter) -> Unit,
+    onOpenBluetoothSheet: () -> Unit,
     onConversationClicked: (Conversation) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(modifier = modifier) {
+        // Connected Bluetooth Quick Banner
+        AnimatedVisibility(
+            visible = bluetoothConnectionState is BluetoothConnectionState.Connected,
+            enter = expandVertically(spring(dampingRatio = Spring.DampingRatioLowBouncy)) + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            val btConnected = bluetoothConnectionState as? BluetoothConnectionState.Connected
+            if (btConnected != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { onOpenBluetoothSheet() }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.BluetoothConnected,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Mode Bluetooth Otomatis Aktif",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            Text(
+                                text = "Tersambung ke ${btConnected.peerDisplayName} • Ketuk untuk atur",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Conversation Search Bar
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = onSearchQueryChanged,
+            placeholder = { Text("Cari chat, grup, atau pesan...") },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+            trailingIcon = {
+                if (searchQuery.isNotEmpty()) {
+                    IconButton(onClick = { onSearchQueryChanged("") }) {
+                        Icon(Icons.Filled.Close, contentDescription = "Bersihkan pencarian")
+                    }
+                }
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 6.dp)
+                .testTag("conversation_search_input")
+        )
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             ChatFilter.entries.forEach { filter ->
@@ -637,12 +903,12 @@ private fun ConversationListPane(
                             )
                             Spacer(modifier = Modifier.height(16.dp))
                             Text(
-                                text = "Belum ada obrolan",
+                                text = if (searchQuery.isNotBlank()) "Tidak ada obrolan cocok" else "Belum ada obrolan",
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Ketuk tombol + di kanan bawah untuk membuat grup, gabung kode undangan, atau chat teman via Exynos ID.",
+                                text = "Ketuk + untuk chat teman via @username, buat grup, atau ketuk BT di atas untuk ngobrol offline via Bluetooth.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -658,7 +924,14 @@ private fun ConversationListPane(
                                     conversation = conv,
                                     currentUserId = currentUserId,
                                     isSelected = conv.id == selectedConversationId,
-                                    onClick = { onConversationClicked(conv) }
+                                    onClick = { onConversationClicked(conv) },
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                        placementSpec = spring(
+                                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        )
+                                    )
                                 )
                             }
                         }
@@ -674,9 +947,11 @@ private fun ConversationCard(
     conversation: Conversation,
     currentUserId: String,
     isSelected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val isGroup = conversation.type == "GROUP"
+    val isBluetooth = conversation.type == "BLUETOOTH"
     val containerColor = if (isSelected) {
         MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
     } else {
@@ -686,8 +961,9 @@ private fun ConversationCard(
     Surface(
         color = containerColor,
         shape = RoundedCornerShape(18.dp),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
             .clickable(onClick = onClick)
             .testTag("conversation_card_${conversation.id}")
     ) {
@@ -699,14 +975,29 @@ private fun ConversationCard(
         ) {
             Surface(
                 shape = CircleShape,
-                color = if (isGroup) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.primaryContainer,
-                modifier = Modifier.size(46.dp)
+                color = when {
+                    isBluetooth -> MaterialTheme.colorScheme.secondaryContainer
+                    isGroup -> MaterialTheme.colorScheme.secondaryContainer
+                    else -> MaterialTheme.colorScheme.primaryContainer
+                },
+                modifier = Modifier.size(48.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        imageVector = if (isGroup) Icons.Filled.Group else Icons.Filled.Person,
-                        contentDescription = if (isGroup) "Grup" else "Obrolan langsung",
-                        tint = if (isGroup) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                        imageVector = when {
+                            isBluetooth -> Icons.Filled.BluetoothConnected
+                            isGroup -> Icons.Filled.Group
+                            else -> Icons.Filled.Person
+                        },
+                        contentDescription = when {
+                            isBluetooth -> "Obrolan Bluetooth"
+                            isGroup -> "Grup"
+                            else -> "Obrolan langsung"
+                        },
+                        tint = when {
+                            isBluetooth || isGroup -> MaterialTheme.colorScheme.secondary
+                            else -> MaterialTheme.colorScheme.primary
+                        },
                         modifier = Modifier.size(22.dp)
                     )
                 }
@@ -720,29 +1011,73 @@ private fun ConversationCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = conversation.displayTitle(currentUserId),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.weight(1f)
-                    )
+                    ) {
+                        Text(
+                            text = conversation.displayTitle(currentUserId),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (isBluetooth) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(50)
+                            ) {
+                                Text(
+                                    text = "BT",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = formatConversationTime(conversation.lastMessageAt?.toDate()),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (conversation.unreadCount > 0) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
                 Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = conversation.lastMessageText.ifBlank { "Ketuk untuk mulai mengobrol" },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = conversation.lastMessageText.ifBlank { "Ketuk untuk mulai mengobrol" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (conversation.unreadCount > 0) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary,
+                            shape = CircleShape
+                        ) {
+                            Text(
+                                text = if (conversation.unreadCount > 99) "99+" else conversation.unreadCount.toString(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
             }
         }
     }

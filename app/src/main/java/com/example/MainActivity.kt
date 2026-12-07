@@ -17,8 +17,8 @@ import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.AP
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.bluetooth.BluetoothChatManager
 import com.example.data.preferences.DataSaverPreferences
-import com.example.data.remote.FirestoreProvider
 import com.example.data.repository.ChatRepository
 import com.example.notifications.NotificationHelper
 import com.example.ui.auth.AuthScreen
@@ -82,10 +82,10 @@ fun ExynosGramApp(initialConversationId: String?) {
                         val app = checkNotNull(this[APPLICATION_KEY]) {
                             "APPLICATION_KEY missing from CreationExtras"
                         }
-                        val db = FirestoreProvider.getInstance(app)
                         ExynosViewModel(
-                            repository = ChatRepository(db),
+                            repository = ChatRepository(app),
                             preferences = DataSaverPreferences(app),
+                            bluetoothManager = BluetoothChatManager(app),
                             appContext = app,
                             currentUserId = uid
                         )

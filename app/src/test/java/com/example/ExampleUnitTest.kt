@@ -1,12 +1,16 @@
 package com.example
 
+import com.example.bluetooth.BluetoothWireCodec
+import com.example.bluetooth.BluetoothWirePacket
 import com.example.data.model.CompressionPreset
 import com.example.data.model.UserProfile
 import com.example.data.model.maskEmailAddress
 import com.example.data.preferences.DataSaverSettings
+import com.example.data.repository.ChatRepository
 import com.example.util.WriteRateLimiter
 import com.example.util.formatBytes
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -76,5 +80,34 @@ class ExampleUnitTest {
         val profile = UserProfile(username = "kevin_dev", displayName = "Kevin")
         assertEquals("@kevin_dev", profile.atUsername)
         assertNull(UserProfile(username = null).atUsername)
+    }
+
+    @Test
+    fun bluetoothConversationAndRelayModelDefaultsWorkProperly() {
+        assertEquals("bt_AABBCCDDEEFF", ChatRepository.btConversationId("aa:bb:cc:dd:ee:ff"))
+        val btConv = com.example.data.model.Conversation(
+            id = "bt_AABBCCDDEEFF",
+            type = "BLUETOOTH",
+            title = "Galaxy S24",
+            bluetoothAddress = "AA:BB:CC:DD:EE:FF"
+        )
+        assertEquals("Galaxy S24", btConv.displayTitle("uid-1"))
+
+        val relayMsg = com.example.data.model.ChatMessage(
+            id = "m1",
+            conversationId = "dm_1_2",
+            senderId = "uid-1",
+            senderName = "Kevin",
+            text = "Halo!",
+            replyToId = "m0",
+            replyToSender = "Budi",
+            replyToText = "Pagi",
+            reactions = mapOf("uid-2" to "🔥"),
+            transport = "RELAY",
+            serverCleared = true
+        )
+        assertEquals("m0", relayMsg.replyToId)
+        assertEquals("🔥", relayMsg.reactions["uid-2"])
+        assertTrue(relayMsg.serverCleared)
     }
 }

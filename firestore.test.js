@@ -328,16 +328,41 @@ test("Messages enforce parent conversation membership, valid image bounds, and i
     })
   );
 
-  // Message update is forbidden; sender can delete own message only
+  // Reply & downloadedBy relay payload succeeds
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc("dm_ab").collection("messages").doc("msg_reply").set({
+      conversationId: "dm_ab",
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      type: "TEXT",
+      text: "Siap dicatat",
+      replyToId: "msg_1",
+      replyToSender: "Alice",
+      replyToText: "Halo, hemat kuota!",
+      downloadedBy: [ALICE_UID],
+      reactions: {},
+      createdAt: pastDate(250),
+    })
+  );
+
+  // Content edit is forbidden, but member can ack download / add reaction, and recipient can delete after download
   await assertFails(
     aliceDb.collection("conversations").doc("dm_ab").collection("messages").doc("msg_1").update({
       text: "Edited",
     })
   );
-  await assertFails(
-    bobDb.collection("conversations").doc("dm_ab").collection("messages").doc("msg_1").delete()
-  );
   await assertSucceeds(
-    aliceDb.collection("conversations").doc("dm_ab").collection("messages").doc("msg_1").delete()
+    bobDb.collection("conversations").doc("dm_ab").collection("messages").doc("msg_reply").update({
+      downloadedBy: [ALICE_UID, BOB_UID],
+      reactions: { [BOB_UID]: "❤️" },
+    })
+  );
+  // Non-member Charlie still cannot delete Alice's message
+  await assertFails(
+    charlieDb.collection("conversations").doc("dm_ab").collection("messages").doc("msg_1").delete()
+  );
+  // Recipient Bob deletes message from server relay once downloaded locally
+  await assertSucceeds(
+    bobDb.collection("conversations").doc("dm_ab").collection("messages").doc("msg_1").delete()
   );
 });
