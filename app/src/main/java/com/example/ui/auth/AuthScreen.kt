@@ -291,7 +291,7 @@ fun AuthScreen(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = "OAuth Google aktif otomatis via Firebase. Untuk login Email/Password tambahan, aktifkan provider Email/Password di Firebase Console.",
+                        text = "Masuk eksklusif dengan Google OAuth via Firebase. Halaman login/daftar Email & Password manual tidak diaktifkan di environment ini dan perlu dikonfigurasi manual lewat Firebase Console.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

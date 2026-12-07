@@ -3,12 +3,12 @@ package com.example.notifications
 import android.util.Log
 import com.example.R
 import com.example.data.preferences.DataSaverPreferences
+import com.example.data.remote.FirestoreProvider
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.CoroutineScope
@@ -22,6 +22,7 @@ import kotlinx.coroutines.tasks.await
 class ExynosMessagingService : FirebaseMessagingService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    @Suppress("OVERRIDE_DEPRECATION")
     override fun onNewToken(token: String) {
         super.onNewToken(token)
         Log.d(TAG, "FCM token refreshed")
@@ -31,7 +32,7 @@ class ExynosMessagingService : FirebaseMessagingService() {
             val uid = Firebase.auth.currentUser?.uid ?: return@launch
             val path = "users/$uid"
             try {
-                val db = FirebaseFirestore.getInstance(getString(R.string.firestore_database_id))
+                val db = FirestoreProvider.getInstance(applicationContext)
                 db.collection("users").document(uid).update(
                     mapOf(
                         "fcmToken" to token,

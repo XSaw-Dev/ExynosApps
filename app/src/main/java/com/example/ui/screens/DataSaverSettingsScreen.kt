@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DataSaverOn
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -53,10 +54,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.model.CompressionPreset
 import com.example.data.model.UserProfile
 import com.example.data.preferences.DataSaverSettings
+import com.example.data.repository.ServerLoadMetrics
 import com.example.notifications.NotificationHelper
 import com.example.util.formatBytes
 
@@ -65,8 +68,10 @@ fun DataSaverSettingsScreen(
     userProfile: UserProfile?,
     fallbackHandle: String,
     settings: DataSaverSettings,
+    serverLoadMetrics: ServerLoadMetrics = ServerLoadMetrics(),
     onPresetSelected: (CompressionPreset) -> Unit,
     onTapToLoadChanged: (Boolean) -> Unit,
+    onLowServerLoadChanged: (Boolean) -> Unit = {},
     onNotificationsChanged: (Boolean) -> Unit,
     onRefreshFcmToken: () -> Unit,
     onSignOut: () -> Unit,
@@ -394,6 +399,83 @@ fun DataSaverSettingsScreen(
                 }
             }
 
+            // Firebase Server Anti-Overload Protection Card
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                ),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Shield,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
+                                Text(
+                                    text = "Proteksi Beban Server Firebase",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = "Cache disk 40 MB + anti-spam 1,2 detik + skip sinkronisasi profil identik",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = settings.lowServerLoadMode,
+                            onCheckedChange = onLowServerLoadChanged,
+                            modifier = Modifier.testTag("low_server_load_switch")
+                        )
+                    }
+
+                    Text(
+                        text = if (settings.lowServerLoadMode) {
+                            "Mode Hemat Server aktif: batas 15 pesan awal & 20 obrolan per listener."
+                        } else {
+                            "Mode Standar aktif: batas 25 pesan awal & 30 obrolan per listener."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            ServerMetricStat(label = "Cache", value = serverLoadMetrics.cacheHits.toString())
+                            ServerMetricStat(label = "Baca", value = serverLoadMetrics.firestoreReads.toString())
+                            ServerMetricStat(label = "Tulis", value = serverLoadMetrics.firestoreWrites.toString())
+                            ServerMetricStat(label = "Skip", value = serverLoadMetrics.skippedSyncOps.toString())
+                            ServerMetricStat(label = "Blokir", value = serverLoadMetrics.blockedBurstWrites.toString())
+                        }
+                    }
+                }
+            }
+
             Button(
                 onClick = onSignOut,
                 colors = ButtonDefaults.buttonColors(
@@ -416,6 +498,26 @@ fun DataSaverSettingsScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
         }
+    }
+}
+
+@Composable
+private fun ServerMetricStat(
+    label: String,
+    value: String
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

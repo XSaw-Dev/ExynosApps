@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material3.AlertDialog
@@ -54,6 +55,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -104,12 +107,26 @@ fun ChatRoomScreen(
     onDeleteMessage: (String) -> Unit,
     onAddMemberByHandle: (String) -> Unit,
     onLeaveGroup: () -> Unit,
+    hasMoreOlderMessages: Boolean = false,
+    isLoadingOlderMessages: Boolean = false,
+    onLoadOlderMessages: () -> Unit = {},
+    statusBanner: String? = null,
+    onClearBanner: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var messageInput by remember { mutableStateOf("") }
     var showGroupInfoDialog by remember { mutableStateOf(false) }
     var fullscreenViewerData by remember { mutableStateOf<Pair<Bitmap, ChatMessage>?>(null) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(statusBanner) {
+        val msg = statusBanner
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            onClearBanner()
+        }
+    }
 
     if (showBackButton) {
         BackHandler(onBack = onBack)
@@ -128,6 +145,7 @@ fun ChatRoomScreen(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -257,6 +275,42 @@ fun ChatRoomScreen(
                                             fullscreenViewerData = bmp to msg
                                         }
                                     )
+                                }
+                                if (hasMoreOlderMessages || isLoadingOlderMessages) {
+                                    item(key = "load_older_footer") {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 6.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = onLoadOlderMessages,
+                                                enabled = !isLoadingOlderMessages,
+                                                shape = RoundedCornerShape(50),
+                                                modifier = Modifier
+                                                    .height(48.dp)
+                                                    .testTag("load_older_messages_button")
+                                            ) {
+                                                if (isLoadingOlderMessages) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(16.dp),
+                                                        strokeWidth = 2.dp
+                                                    )
+                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                    Text("Memuat riwayat...")
+                                                } else {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.History,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text("Muat pesan lebih lama")
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

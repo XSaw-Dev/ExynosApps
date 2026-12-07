@@ -19,10 +19,12 @@ private val Context.exynosDataStore: DataStore<Preferences> by preferencesDataSt
 data class DataSaverSettings(
     val compressionPreset: CompressionPreset = CompressionPreset.ECO,
     val tapToLoadImages: Boolean = false,
+    val lowServerLoadMode: Boolean = true,
     val notificationsEnabled: Boolean = true,
     val totalOriginalBytes: Long = 0L,
     val totalCompressedBytes: Long = 0L,
-    val fcmToken: String? = null
+    val fcmToken: String? = null,
+    val lastSyncedProfileKey: String? = null
 ) {
     val savedBytes: Long
         get() = (totalOriginalBytes - totalCompressedBytes).coerceAtLeast(0L)
@@ -39,10 +41,12 @@ class DataSaverPreferences(context: Context) {
         DataSaverSettings(
             compressionPreset = CompressionPreset.fromRaw(prefs[KEY_PRESET]),
             tapToLoadImages = prefs[KEY_TAP_TO_LOAD] ?: false,
+            lowServerLoadMode = prefs[KEY_LOW_SERVER_LOAD] ?: true,
             notificationsEnabled = prefs[KEY_NOTIFICATIONS] ?: true,
             totalOriginalBytes = prefs[KEY_ORIGINAL_BYTES] ?: 0L,
             totalCompressedBytes = prefs[KEY_COMPRESSED_BYTES] ?: 0L,
-            fcmToken = prefs[KEY_FCM_TOKEN]
+            fcmToken = prefs[KEY_FCM_TOKEN],
+            lastSyncedProfileKey = prefs[KEY_LAST_SYNCED_PROFILE]
         )
     }
 
@@ -55,6 +59,12 @@ class DataSaverPreferences(context: Context) {
     suspend fun setTapToLoadImages(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[KEY_TAP_TO_LOAD] = enabled
+        }
+    }
+
+    suspend fun setLowServerLoadMode(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_LOW_SERVER_LOAD] = enabled
         }
     }
 
@@ -80,12 +90,20 @@ class DataSaverPreferences(context: Context) {
         }
     }
 
+    suspend fun saveLastSyncedProfileKey(key: String) {
+        dataStore.edit { prefs ->
+            prefs[KEY_LAST_SYNCED_PROFILE] = key
+        }
+    }
+
     private companion object {
         val KEY_PRESET = stringPreferencesKey("compression_preset")
         val KEY_TAP_TO_LOAD = booleanPreferencesKey("tap_to_load_images")
+        val KEY_LOW_SERVER_LOAD = booleanPreferencesKey("low_server_load_mode")
         val KEY_NOTIFICATIONS = booleanPreferencesKey("notifications_enabled")
         val KEY_ORIGINAL_BYTES = longPreferencesKey("total_original_bytes")
         val KEY_COMPRESSED_BYTES = longPreferencesKey("total_compressed_bytes")
         val KEY_FCM_TOKEN = stringPreferencesKey("fcm_token")
+        val KEY_LAST_SYNCED_PROFILE = stringPreferencesKey("last_synced_profile_key")
     }
 }

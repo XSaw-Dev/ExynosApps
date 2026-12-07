@@ -18,6 +18,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.preferences.DataSaverPreferences
+import com.example.data.remote.FirestoreProvider
 import com.example.data.repository.ChatRepository
 import com.example.notifications.NotificationHelper
 import com.example.ui.auth.AuthScreen
@@ -27,7 +28,6 @@ import com.example.ui.viewmodel.ExynosViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 
 class MainActivity : ComponentActivity() {
     private var notificationConversationId by mutableStateOf<String?>(null)
@@ -82,8 +82,7 @@ fun ExynosGramApp(initialConversationId: String?) {
                         val app = checkNotNull(this[APPLICATION_KEY]) {
                             "APPLICATION_KEY missing from CreationExtras"
                         }
-                        val databaseId = app.getString(R.string.firestore_database_id)
-                        val db = FirebaseFirestore.getInstance(databaseId)
+                        val db = FirestoreProvider.getInstance(app)
                         ExynosViewModel(
                             repository = ChatRepository(db),
                             preferences = DataSaverPreferences(app),

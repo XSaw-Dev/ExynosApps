@@ -13,11 +13,14 @@ import com.example.data.model.UserProfile
 import com.example.data.preferences.DataSaverPreferences
 import com.example.data.preferences.DataSaverSettings
 import com.example.data.repository.ChatRepository
+import com.example.data.repository.ServerLoadMetrics
 import com.example.notifications.NotificationHelper
 import com.example.util.CompressedImageResult
 import com.example.util.ImageCompressor
+import com.example.util.WriteRateLimiter
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CancellationException
@@ -27,12 +30,16 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlin.math.ceil
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ExynosViewModel(
@@ -41,6 +48,8 @@ class ExynosViewModel(
     private val appContext: Context,
     val currentUserId: String
 ) : ViewModel() {
+
+    private val rateLimiter = WriteRateLimiter()
 
     private val _activeConversationId = MutableStateFlow<String?>(null)
     val activeConversationId: StateFlow<String?> = _activeConversationId.asStateFlow()
@@ -56,6 +65,16 @@ class ExynosViewModel(
 
     private val _isSendingMessage = MutableStateFlow(false)
     val isSendingMessage: StateFlow<Boolean> = _isSendingMessage.asStateFlow()
+
+    private val _olderMessages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    private val _olderCursor = MutableStateFlow<DocumentSnapshot?>(null)
+    private val _hasMoreOlderMessages = MutableStateFlow(false)
+    val hasMoreOlderMessages: StateFlow<Boolean> = _hasMoreOlderMessages.asStateFlow()
+
+    private val _isLoadingOlderMessages = MutableStateFlow(false)
+    val isLoadingOlderMessages: StateFlow<Boolean> = _isLoadingOlderMessages.asStateFlow()
+
+    val serverLoadMetrics: StateFlow<ServerLoadMetrics> = repository.serverLoadMetrics
 
     val settingsState: StateFlow<DataSaverSettings> = preferences.settingsFlow
         .stateIn(
@@ -79,16 +98,21 @@ class ExynosViewModel(
         )
 
     val conversationsState: StateFlow<UiState<List<Conversation>>> =
-        repository.observeConversations(currentUserId)
-            .map<List<Conversation>, UiState<List<Conversation>>> { UiState.Success(it) }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val rootError = firestoreError ?: error
-                Log.w(TAG, "Error observing conversations", rootError)
-                emit(UiState.Error(rootError.message ?: "Gagal memuat obrolan"))
+        settingsState
+            .map { if (it.lowServerLoadMode) 20L else 30L }
+            .distinctUntilChanged()
+            .flatMapLatest { maxConvs ->
+                repository.observeConversations(currentUserId, maxItems = maxConvs)
+                    .map<List<Conversation>, UiState<List<Conversation>>> { UiState.Success(it) }
+                    .catch { error ->
+                        val firestoreError = generateSequence(error) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()
+                        if (firestoreError == null && error is CancellationException) throw error
+                        val rootError = firestoreError ?: error
+                        Log.w(TAG, "Error observing conversations", rootError)
+                        emit(UiState.Error(rootError.message ?: "Gagal memuat obrolan"))
+                    }
             }
             .stateIn(
                 scope = viewModelScope,
@@ -96,13 +120,22 @@ class ExynosViewModel(
                 initialValue = UiState.Loading
             )
 
-    val activeMessagesState: StateFlow<UiState<List<ChatMessage>>> =
-        _activeConversationId.flatMapLatest { convId ->
+    private val liveMessagesFlow = combine(
+        _activeConversationId,
+        settingsState.map { if (it.lowServerLoadMode) 15L else 25L }.distinctUntilChanged()
+    ) { convId, pageSize -> convId to pageSize }
+        .flatMapLatest { (convId, pageSize) ->
             if (convId.isNullOrBlank()) {
                 flowOf(UiState.Success(emptyList()))
             } else {
-                repository.observeMessages(convId)
-                    .map<List<ChatMessage>, UiState<List<ChatMessage>>> { UiState.Success(it) }
+                repository.observeMessages(convId, pageSize = pageSize)
+                    .map<_, UiState<List<ChatMessage>>> { page ->
+                        if (_olderMessages.value.isEmpty()) {
+                            _olderCursor.value = page.oldestSnapshot
+                            _hasMoreOlderMessages.value = page.hasMore
+                        }
+                        UiState.Success(page.messages)
+                    }
                     .catch { error ->
                         val firestoreError = generateSequence(error) { it.cause }
                             .filterIsInstance<FirebaseFirestoreException>()
@@ -112,6 +145,22 @@ class ExynosViewModel(
                         Log.w(TAG, "Error observing messages", rootError)
                         emit(UiState.Error(rootError.message ?: "Gagal memuat pesan"))
                     }
+            }
+        }
+
+    val activeMessagesState: StateFlow<UiState<List<ChatMessage>>> =
+        combine(liveMessagesFlow, _olderMessages) { liveState, older ->
+            when (liveState) {
+                is UiState.Success -> {
+                    if (older.isEmpty()) {
+                        liveState
+                    } else {
+                        val liveIds = liveState.data.mapTo(HashSet()) { it.id }
+                        val merged = liveState.data + older.filter { it.id !in liveIds }
+                        UiState.Success(merged)
+                    }
+                }
+                else -> liveState
             }
         }.stateIn(
             scope = viewModelScope,
@@ -130,6 +179,7 @@ class ExynosViewModel(
     private fun bootstrapUserSession() {
         viewModelScope.launch {
             val user = Firebase.auth.currentUser ?: return@launch
+            val savedSettings = preferences.settingsFlow.first()
             val token = try {
                 FirebaseMessaging.getInstance().token.await()
             } catch (e: Exception) {
@@ -139,10 +189,14 @@ class ExynosViewModel(
             if (!token.isNullOrBlank()) {
                 preferences.saveFcmToken(token)
             }
-            repository.ensureUserSignedInProfile(user, token)
-                .onFailure { e ->
-                    _statusBanner.value = e.localizedMessage ?: "Gagal menyinkronkan profil"
-                }
+            repository.ensureUserSignedInProfile(
+                user = user,
+                fcmToken = token,
+                lastSyncedProfileKey = savedSettings.lastSyncedProfileKey,
+                onSyncedKey = { key -> preferences.saveLastSyncedProfileKey(key) }
+            ).onFailure { e ->
+                _statusBanner.value = e.localizedMessage ?: "Gagal menyinkronkan profil"
+            }
         }
     }
 
@@ -190,9 +244,37 @@ class ExynosViewModel(
     }
 
     fun selectConversation(conversationId: String?) {
+        if (_activeConversationId.value != conversationId) {
+            _olderMessages.value = emptyList()
+            _olderCursor.value = null
+            _hasMoreOlderMessages.value = false
+            _isLoadingOlderMessages.value = false
+        }
         _activeConversationId.value = conversationId
         if (conversationId == null) {
             _pendingCompressedImage.value = null
+        }
+    }
+
+    fun loadOlderMessages() {
+        val convId = _activeConversationId.value ?: return
+        val cursor = _olderCursor.value ?: return
+        if (_isLoadingOlderMessages.value) return
+
+        viewModelScope.launch {
+            _isLoadingOlderMessages.value = true
+            repository.loadOlderMessages(convId, cursor)
+                .onSuccess { page ->
+                    val existingIds = _olderMessages.value.mapTo(HashSet()) { it.id }
+                    val appended = page.messages.filter { it.id !in existingIds }
+                    _olderMessages.value = _olderMessages.value + appended
+                    _olderCursor.value = page.oldestSnapshot
+                    _hasMoreOlderMessages.value = page.hasMore
+                }
+                .onFailure { e ->
+                    _statusBanner.value = e.localizedMessage ?: "Gagal memuat riwayat pesan"
+                }
+            _isLoadingOlderMessages.value = false
         }
     }
 
@@ -209,6 +291,12 @@ class ExynosViewModel(
     fun setTapToLoadImages(enabled: Boolean) {
         viewModelScope.launch {
             preferences.setTapToLoadImages(enabled)
+        }
+    }
+
+    fun setLowServerLoadMode(enabled: Boolean) {
+        viewModelScope.launch {
+            preferences.setLowServerLoadMode(enabled)
         }
     }
 
@@ -254,9 +342,20 @@ class ExynosViewModel(
     }
 
     fun sendMessage(conversationId: String, text: String) {
+        if (_isSendingMessage.value) return
         val pendingImg = _pendingCompressedImage.value
         val senderName = currentDisplayName()
         if (pendingImg == null && text.isBlank()) return
+
+        when (val decision = rateLimiter.tryAcquire(System.currentTimeMillis())) {
+            is WriteRateLimiter.Decision.Throttled -> {
+                repository.recordBlockedBurstWrite()
+                val waitSec = ceil(decision.waitMillis / 1000.0).toInt().coerceAtLeast(1)
+                _statusBanner.value = "Proteksi server aktif: tunggu ${waitSec}d sebelum mengirim lagi."
+                return
+            }
+            is WriteRateLimiter.Decision.Allowed -> Unit
+        }
 
         viewModelScope.launch {
             _isSendingMessage.value = true

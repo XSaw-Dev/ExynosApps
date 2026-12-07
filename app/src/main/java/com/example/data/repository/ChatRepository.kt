@@ -1,11 +1,11 @@
 package com.example.data.repository
 
 import android.content.Context
-import com.example.R
 import com.example.data.model.ChatMessage
 import com.example.data.model.Conversation
 import com.example.data.model.UserHandle
 import com.example.data.model.UserProfile
+import com.example.data.remote.FirestoreProvider
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
 import com.example.util.CompressedImageResult
@@ -22,22 +22,62 @@ import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.tasks.await
 import java.security.SecureRandom
+
+data class ServerLoadMetrics(
+    val firestoreReads: Long = 0L,
+    val cacheHits: Long = 0L,
+    val firestoreWrites: Long = 0L,
+    val skippedSyncOps: Long = 0L,
+    val blockedBurstWrites: Long = 0L
+)
+
+data class MessagePage(
+    val messages: List<ChatMessage>,
+    val oldestSnapshot: DocumentSnapshot?,
+    val hasMore: Boolean
+)
 
 class ChatRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
 ) {
-    constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
-    )
+    constructor(context: Context) : this(FirestoreProvider.getInstance(context))
+
+    private val _serverLoadMetrics = MutableStateFlow(ServerLoadMetrics())
+    val serverLoadMetrics: StateFlow<ServerLoadMetrics> = _serverLoadMetrics.asStateFlow()
+
+    fun recordBlockedBurstWrite() {
+        _serverLoadMetrics.update { it.copy(blockedBurstWrites = it.blockedBurstWrites + 1L) }
+    }
+
+    private fun recordSnapshotRead(isFromCache: Boolean, docCount: Int) {
+        val count = docCount.coerceAtLeast(1).toLong()
+        _serverLoadMetrics.update {
+            if (isFromCache) {
+                it.copy(cacheHits = it.cacheHits + count)
+            } else {
+                it.copy(firestoreReads = it.firestoreReads + count)
+            }
+        }
+    }
+
+    private fun recordWrite(ops: Long = 1L) {
+        _serverLoadMetrics.update { it.copy(firestoreWrites = it.firestoreWrites + ops) }
+    }
+
+    private fun recordRead(ops: Long = 1L) {
+        _serverLoadMetrics.update { it.copy(firestoreReads = it.firestoreReads + ops) }
+    }
 
     private fun requireUserId(): String {
         return auth.currentUser?.uid?.takeIf { it.isNotBlank() }
@@ -52,7 +92,9 @@ class ChatRepository(
 
     suspend fun ensureUserSignedInProfile(
         user: FirebaseUser,
-        fcmToken: String?
+        fcmToken: String?,
+        lastSyncedProfileKey: String? = null,
+        onSyncedKey: suspend (String) -> Unit = {}
     ): Result<UserProfile> {
         val uid = user.uid
         val path = "users/$uid"
@@ -64,8 +106,26 @@ class ChatRepository(
             val cleanEmail = user.email?.take(120)
             val cleanToken = fcmToken?.takeIf { it.isNotBlank() }?.take(512)
 
+            // Skip redundant startup reads/writes if profile fingerprint is unchanged
+            val syncKey = "$uid|$displayName|${cleanToken.orEmpty()}"
+            if (syncKey == lastSyncedProfileKey) {
+                _serverLoadMetrics.update { it.copy(skippedSyncOps = it.skippedSyncOps + 4L) }
+                return Result.success(
+                    UserProfile(
+                        id = uid,
+                        userId = uid,
+                        handle = handle,
+                        displayName = displayName,
+                        email = cleanEmail,
+                        fcmToken = cleanToken,
+                        notificationsEnabled = true
+                    )
+                )
+            }
+
             val userRef = db.collection("users").document(uid)
             val existingUser = userRef.get().await()
+            recordRead()
             if (!existingUser.exists()) {
                 val payload = mapOf(
                     "userId" to uid,
@@ -78,6 +138,7 @@ class ChatRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
                 userRef.set(payload).await()
+                recordWrite()
             } else {
                 val updatePayload = mapOf(
                     "displayName" to displayName,
@@ -85,10 +146,12 @@ class ChatRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
                 userRef.update(updatePayload).await()
+                recordWrite()
             }
 
             val handleRef = db.collection("user_handles").document(handle)
             val existingHandle = handleRef.get().await()
+            recordRead()
             if (!existingHandle.exists()) {
                 handleRef.set(
                     mapOf(
@@ -98,6 +161,7 @@ class ChatRepository(
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
+                recordWrite()
             } else {
                 handleRef.update(
                     mapOf(
@@ -105,10 +169,14 @@ class ChatRepository(
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
+                recordWrite()
             }
 
-            val refreshed = userRef.get().await()
-                .toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            onSyncedKey(syncKey)
+
+            val refreshed = existingUser.takeIf { it.exists() }
+                ?.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                ?.copy(displayName = displayName, fcmToken = cleanToken ?: existingUser.getString("fcmToken"))
                 ?: UserProfile(
                     id = uid,
                     userId = uid,
@@ -138,6 +206,7 @@ class ChatRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
+            recordWrite()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -158,6 +227,7 @@ class ChatRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
+            recordWrite()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -174,6 +244,7 @@ class ChatRepository(
             db.collection("users").document(userId)
                 .snapshots()
                 .map { snapshot ->
+                    recordSnapshotRead(snapshot.metadata.isFromCache, 1)
                     snapshot.toObject(
                         UserProfile::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -193,15 +264,16 @@ class ChatRepository(
         )
     }
 
-    fun observeConversations(userId: String): Flow<List<Conversation>> = flow {
+    fun observeConversations(userId: String, maxItems: Long = 20L): Flow<List<Conversation>> = flow {
         require(userId.isNotBlank()) { "User ID must not be blank" }
         val path = "conversations"
         emitAll(
             db.collection(path)
                 .whereArrayContains("memberUids", userId)
-                .limit(30)
+                .limit(maxItems.coerceIn(5L, 30L))
                 .snapshots()
                 .map { snapshot ->
+                    recordSnapshotRead(snapshot.metadata.isFromCache, snapshot.size())
                     snapshot.toObjects(
                         Conversation::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -221,21 +293,28 @@ class ChatRepository(
         )
     }
 
-    fun observeMessages(conversationId: String): Flow<List<ChatMessage>> = flow {
+    fun observeMessages(conversationId: String, pageSize: Long = 15L): Flow<MessagePage> = flow {
         val uid = requireUserId()
         require(conversationId.isNotBlank()) { "Conversation ID must not be blank" }
+        val safePageSize = pageSize.coerceIn(5L, 40L)
         val path = "conversations/$conversationId/messages"
         emitAll(
             db.collection("conversations")
                 .document(conversationId)
                 .collection("messages")
                 .orderBy("createdAt", Query.Direction.DESCENDING)
-                .limit(50)
+                .limit(safePageSize)
                 .snapshots()
                 .map { snapshot ->
-                    snapshot.toObjects(
+                    recordSnapshotRead(snapshot.metadata.isFromCache, snapshot.size())
+                    val items = snapshot.toObjects(
                         ChatMessage::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                    MessagePage(
+                        messages = items,
+                        oldestSnapshot = snapshot.documents.lastOrNull(),
+                        hasMore = snapshot.documents.size >= safePageSize.toInt()
                     )
                 }
                 .catch { error ->
@@ -252,6 +331,43 @@ class ChatRepository(
         )
     }
 
+    suspend fun loadOlderMessages(
+        conversationId: String,
+        cursor: DocumentSnapshot,
+        pageSize: Long = 20L
+    ): Result<MessagePage> {
+        val path = "conversations/$conversationId/messages"
+        return try {
+            requireUserId()
+            val safePageSize = pageSize.coerceIn(5L, 30L)
+            val snapshot = db.collection("conversations")
+                .document(conversationId)
+                .collection("messages")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .startAfter(cursor)
+                .limit(safePageSize)
+                .get()
+                .await()
+            recordSnapshotRead(snapshot.metadata.isFromCache, snapshot.size())
+            val items = snapshot.toObjects(
+                ChatMessage::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )
+            Result.success(
+                MessagePage(
+                    messages = items,
+                    oldestSnapshot = snapshot.documents.lastOrNull(),
+                    hasMore = snapshot.documents.size >= safePageSize.toInt()
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun lookupHandle(rawHandle: String): Result<UserHandle> {
         val cleanHandle = rawHandle.trim().lowercase()
         val path = "user_handles/$cleanHandle"
@@ -261,6 +377,7 @@ class ChatRepository(
                 "Format Exynos ID tidak valid (contoh: exy_ab12cd34)."
             }
             val snap = db.collection("user_handles").document(cleanHandle).get().await()
+            recordSnapshotRead(snap.metadata.isFromCache, 1)
             val found = snap.toObject(
                 UserHandle::class.java,
                 DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -290,6 +407,7 @@ class ChatRepository(
             path = "conversations/$dmId"
             val docRef = db.collection("conversations").document(dmId)
             val existing = docRef.get().await()
+            recordSnapshotRead(existing.metadata.isFromCache, 1)
             if (existing.exists()) {
                 return Result.success(dmId)
             }
@@ -315,6 +433,7 @@ class ChatRepository(
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             docRef.set(payload).await()
+            recordWrite()
             Result.success(dmId)
         } catch (e: CancellationException) {
             throw e
@@ -388,6 +507,7 @@ class ChatRepository(
                 batch.set(groupRef, convPayload)
                 batch.set(inviteRef, invitePayload)
             }.await()
+            recordWrite(2L)
 
             Result.success(groupRef.id)
         } catch (e: CancellationException) {
@@ -411,6 +531,7 @@ class ChatRepository(
             }
 
             val inviteSnap = db.collection("group_invites").document(code).get().await()
+            recordSnapshotRead(inviteSnap.metadata.isFromCache, 1)
             if (!inviteSnap.exists()) {
                 return Result.failure(IllegalArgumentException("Kode undangan '$code' tidak ditemukan."))
             }
@@ -428,6 +549,7 @@ class ChatRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
+            recordWrite()
 
             Result.success(conversationId)
         } catch (e: CancellationException) {
@@ -454,6 +576,7 @@ class ChatRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
+            recordWrite()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -474,6 +597,7 @@ class ChatRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
+            recordWrite()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -514,6 +638,7 @@ class ChatRepository(
                 batch.set(msgRef, msgPayload)
                 batch.update(convRef, convUpdate)
             }.await()
+            recordWrite(2L)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -568,6 +693,7 @@ class ChatRepository(
                 batch.set(msgRef, msgPayload)
                 batch.update(convRef, convUpdate)
             }.await()
+            recordWrite(2L)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -587,6 +713,7 @@ class ChatRepository(
                 .document(messageId)
                 .delete()
                 .await()
+            recordWrite()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

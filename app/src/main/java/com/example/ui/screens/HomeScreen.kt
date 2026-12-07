@@ -111,6 +111,9 @@ fun ExynosHomeScreen(
     val pendingCompressedImage by viewModel.pendingCompressedImage.collectAsStateWithLifecycle()
     val isCompressingImage by viewModel.isCompressingImage.collectAsStateWithLifecycle()
     val isSendingMessage by viewModel.isSendingMessage.collectAsStateWithLifecycle()
+    val hasMoreOlderMessages by viewModel.hasMoreOlderMessages.collectAsStateWithLifecycle()
+    val isLoadingOlderMessages by viewModel.isLoadingOlderMessages.collectAsStateWithLifecycle()
+    val serverLoadMetrics by viewModel.serverLoadMetrics.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
@@ -181,7 +184,12 @@ fun ExynosHomeScreen(
                     viewModel.leaveGroup(activeConversation.id) {
                         viewModel.selectConversation(null)
                     }
-                }
+                },
+                hasMoreOlderMessages = hasMoreOlderMessages,
+                isLoadingOlderMessages = isLoadingOlderMessages,
+                onLoadOlderMessages = viewModel::loadOlderMessages,
+                statusBanner = statusBanner,
+                onClearBanner = viewModel::clearBanner
             )
         } else {
             Row(modifier = Modifier.fillMaxSize()) {
@@ -373,8 +381,10 @@ fun ExynosHomeScreen(
                             userProfile = userProfile,
                             fallbackHandle = "exy_${viewModel.currentUserId.filter { it.isLetterOrDigit() }.lowercase().take(8)}",
                             settings = settings,
+                            serverLoadMetrics = serverLoadMetrics,
                             onPresetSelected = viewModel::setCompressionPreset,
                             onTapToLoadChanged = viewModel::setTapToLoadImages,
+                            onLowServerLoadChanged = viewModel::setLowServerLoadMode,
                             onNotificationsChanged = viewModel::setNotificationsEnabled,
                             onRefreshFcmToken = viewModel::refreshFcmToken,
                             onSignOut = {
@@ -429,7 +439,10 @@ fun ExynosHomeScreen(
                                                 viewModel.leaveGroup(activeConversation.id) {
                                                     viewModel.selectConversation(null)
                                                 }
-                                            }
+                                            },
+                                            hasMoreOlderMessages = hasMoreOlderMessages,
+                                            isLoadingOlderMessages = isLoadingOlderMessages,
+                                            onLoadOlderMessages = viewModel::loadOlderMessages
                                         )
                                     } else {
                                         Column(
