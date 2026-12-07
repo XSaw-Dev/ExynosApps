@@ -60,15 +60,15 @@ fun NewDirectChatDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Masukkan Exynos ID teman (contoh: exy_ab12cd34) untuk mulai mengobrol.",
+                    text = "Masukkan @username atau Exynos ID teman (contoh: @kevin_dev atau exy_ab12cd34) untuk mulai mengobrol.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 OutlinedTextField(
                     value = handle,
                     onValueChange = { handle = it },
-                    label = { Text("Exynos ID Teman") },
-                    placeholder = { Text("exy_xxxxxxxx") },
+                    label = { Text("@username / Exynos ID") },
+                    placeholder = { Text("@username atau exy_xxxxxxxx") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()

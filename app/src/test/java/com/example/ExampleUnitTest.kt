@@ -1,10 +1,13 @@
 package com.example
 
 import com.example.data.model.CompressionPreset
+import com.example.data.model.UserProfile
+import com.example.data.model.maskEmailAddress
 import com.example.data.preferences.DataSaverSettings
 import com.example.util.WriteRateLimiter
 import com.example.util.formatBytes
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -64,5 +67,14 @@ class ExampleUnitTest {
 
         // Advance past 15s window from first write (10_000 + 15_001 = 25_001)
         assertTrue(limiter.tryAcquire(25_100L) is WriteRateLimiter.Decision.Allowed)
+    }
+
+    @Test
+    fun emailMaskingAndAtUsernameWorkProperly() {
+        assertEquals("ke•••••@gmail.com", maskEmailAddress("kevinalvarro18@gmail.com"))
+        assertEquals("Disembunyikan", maskEmailAddress(null))
+        val profile = UserProfile(username = "kevin_dev", displayName = "Kevin")
+        assertEquals("@kevin_dev", profile.atUsername)
+        assertNull(UserProfile(username = null).atUsername)
     }
 }

@@ -12,13 +12,28 @@ data class UserProfile(
     @DocumentId val id: String = "",
     val userId: String = "",
     val handle: String = "",
+    val username: String? = null,
     val displayName: String = "",
+    val bio: String? = null,
     val email: String? = null,
+    val showEmail: Boolean = false,
     val fcmToken: String? = null,
     val notificationsEnabled: Boolean = true,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
-)
+) {
+    val atUsername: String?
+        get() = username?.takeIf { it.isNotBlank() }?.let { "@$it" }
+}
+
+fun maskEmailAddress(email: String?): String {
+    val clean = email?.trim().orEmpty()
+    if (clean.isBlank() || "@" !in clean) return "Disembunyikan"
+    val local = clean.substringBefore("@")
+    val domain = clean.substringAfter("@")
+    val visiblePrefix = local.take(2)
+    return "$visiblePrefix•••••@$domain"
+}
 
 @Keep
 @IgnoreExtraProperties

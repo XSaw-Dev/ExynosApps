@@ -66,6 +66,9 @@ class ExynosViewModel(
     private val _isSendingMessage = MutableStateFlow(false)
     val isSendingMessage: StateFlow<Boolean> = _isSendingMessage.asStateFlow()
 
+    private val _isSavingProfile = MutableStateFlow(false)
+    val isSavingProfile: StateFlow<Boolean> = _isSavingProfile.asStateFlow()
+
     private val _olderMessages = MutableStateFlow<List<ChatMessage>>(emptyList())
     private val _olderCursor = MutableStateFlow<DocumentSnapshot?>(null)
     private val _hasMoreOlderMessages = MutableStateFlow(false)
@@ -305,6 +308,39 @@ class ExynosViewModel(
             preferences.setNotificationsEnabled(enabled)
             repository.updateNotificationsEnabled(enabled)
                 .onFailure { _statusBanner.value = it.localizedMessage }
+        }
+    }
+
+    fun setShowEmail(showEmail: Boolean) {
+        viewModelScope.launch {
+            repository.updateShowEmail(showEmail)
+                .onFailure { _statusBanner.value = it.localizedMessage ?: "Gagal mengubah privasi Gmail" }
+        }
+    }
+
+    fun saveTelegramProfile(
+        displayName: String,
+        username: String?,
+        bio: String?,
+        showEmail: Boolean,
+        onSuccess: () -> Unit = {}
+    ) {
+        if (_isSavingProfile.value) return
+        viewModelScope.launch {
+            _isSavingProfile.value = true
+            repository.updateTelegramProfile(
+                displayName = displayName,
+                rawUsername = username,
+                rawBio = bio,
+                showEmail = showEmail,
+                currentProfile = userProfile.value
+            ).onSuccess {
+                _statusBanner.value = "Profil berhasil diperbarui"
+                onSuccess()
+            }.onFailure { e ->
+                _statusBanner.value = e.localizedMessage ?: "Gagal memperbarui profil"
+            }
+            _isSavingProfile.value = false
         }
     }
 

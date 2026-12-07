@@ -58,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.model.CompressionPreset
 import com.example.data.model.UserProfile
+import com.example.data.model.maskEmailAddress
 import com.example.data.preferences.DataSaverSettings
 import com.example.data.repository.ServerLoadMetrics
 import com.example.notifications.NotificationHelper
@@ -119,9 +120,21 @@ fun DataSaverSettingsScreen(
                         style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    if (!userProfile?.email.isNullOrBlank()) {
+                    if (!userProfile?.atUsername.isNullOrBlank()) {
                         Text(
-                            text = userProfile.email.orEmpty(),
+                            text = userProfile?.atUsername.orEmpty(),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    if (!userProfile?.email.isNullOrBlank()) {
+                        val shownEmail = if (userProfile?.showEmail == true) {
+                            userProfile.email.orEmpty()
+                        } else {
+                            maskEmailAddress(userProfile?.email)
+                        }
+                        Text(
+                            text = shownEmail,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

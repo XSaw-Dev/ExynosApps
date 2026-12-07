@@ -81,9 +81,14 @@ test("User profile enforces strict PII isolation and owner-only CRUD", async () 
     })
   );
 
-  // Alice can update her FCM token and notification toggle, but cannot mutate createdAt or handle
+  // Alice can update her Telegram-style profile (username, bio, showEmail) and FCM token,
+  // but cannot mutate createdAt or immutable exynos handle
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).update({
+      displayName: "Alice Dev",
+      username: "alice_dev",
+      bio: "Hemat kuota selalu",
+      showEmail: false,
       fcmToken: "fcm_token_xyz",
       notificationsEnabled: false,
       updatedAt: pastDate(500),
@@ -91,8 +96,32 @@ test("User profile enforces strict PII isolation and owner-only CRUD", async () 
   );
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).update({
+      username: "Bad Name!",
+      updatedAt: pastDate(500),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
       handle: "exy_other",
       updatedAt: pastDate(500),
+    })
+  );
+
+  // Alice reserves her @alice_dev handle; Bob cannot hijack it
+  await assertSucceeds(
+    aliceDb.collection("user_handles").doc("alice_dev").set({
+      userId: ALICE_UID,
+      handle: "alice_dev",
+      displayName: "Alice Dev",
+      updatedAt: pastDate(400),
+    })
+  );
+  await assertFails(
+    bobDb.collection("user_handles").doc("alice_dev").set({
+      userId: BOB_UID,
+      handle: "alice_dev",
+      displayName: "Bob Hijack",
+      updatedAt: pastDate(300),
     })
   );
 

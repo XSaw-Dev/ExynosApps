@@ -4,6 +4,7 @@
     <string name="sign_in_google">Masuk dengan Google</string>
     <string name="tab_chats">Obrolan</string>
     <string name="tab_data_saver">Hemat Data</string>
+    <string name="tab_profile">Profil</string>
     <string name="channel_messages_name">Pesan Real-Time</string>
     <string name="channel_messages_desc">Notifikasi ringan untuk pesan baru ExynosGram</string>
 </resources>

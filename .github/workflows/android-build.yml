@@ -28,6 +28,12 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Restore cached CI debug.keystore (if any)
+        uses: actions/cache@v4
+        with:
+          path: debug.keystore
+          key: ci-debug-keystore-v1
+
       - name: Prepare debug.keystore
         env:
           DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
@@ -39,7 +45,7 @@ jobs:
           fi
 
           if [ ! -f debug.keystore ]; then
-            echo "debug.keystore.base64 tidak ada di repo, membuat debug.keystore standar untuk CI build..."
+            echo "Membuat debug.keystore standar untuk CI build..."
             keytool -genkeypair -v \
               -keystore debug.keystore \
               -storepass android \
@@ -49,9 +55,10 @@ jobs:
               -keysize 2048 \
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
-            echo "SHA-1 CI debug.keystore (tambahkan ke Firebase Console jika pakai Google Sign-In):"
-            keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -E "SHA1:|SHA256:" || true
           fi
+
+          echo "=== Fingerprint APK Debug (wajib terdaftar di Firebase Console untuk Google Sign-In) ==="
+          keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -E "SHA1:|SHA256:" || true
 
       - name: Restore app/google-services.json from GitHub Secret
         env:

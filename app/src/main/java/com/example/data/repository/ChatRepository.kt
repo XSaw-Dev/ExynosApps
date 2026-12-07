@@ -117,6 +117,7 @@ class ChatRepository(
                         handle = handle,
                         displayName = displayName,
                         email = cleanEmail,
+                        showEmail = false,
                         fcmToken = cleanToken,
                         notificationsEnabled = true
                     )
@@ -126,12 +127,15 @@ class ChatRepository(
             val userRef = db.collection("users").document(uid)
             val existingUser = userRef.get().await()
             recordRead()
+            val resolvedDisplayName: String
             if (!existingUser.exists()) {
+                resolvedDisplayName = displayName
                 val payload = mapOf(
                     "userId" to uid,
                     "handle" to handle,
-                    "displayName" to displayName,
+                    "displayName" to resolvedDisplayName,
                     "email" to cleanEmail,
+                    "showEmail" to false,
                     "fcmToken" to cleanToken,
                     "notificationsEnabled" to true,
                     "createdAt" to FieldValue.serverTimestamp(),
@@ -140,13 +144,19 @@ class ChatRepository(
                 userRef.set(payload).await()
                 recordWrite()
             } else {
-                val updatePayload = mapOf(
-                    "displayName" to displayName,
-                    "fcmToken" to cleanToken,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                ).filterValues { it != null }
-                userRef.update(updatePayload).await()
-                recordWrite()
+                val existingName = existingUser.getString("displayName")?.takeIf { it.isNotBlank() }
+                resolvedDisplayName = existingName ?: displayName
+                val existingToken = existingUser.getString("fcmToken")
+                val needsUpdate = existingName == null || (cleanToken != null && cleanToken != existingToken)
+                if (needsUpdate) {
+                    val updatePayload = mapOf(
+                        "displayName" to if (existingName == null) resolvedDisplayName else null,
+                        "fcmToken" to cleanToken,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ).filterValues { it != null }
+                    userRef.update(updatePayload).await()
+                    recordWrite()
+                }
             }
 
             val handleRef = db.collection("user_handles").document(handle)
@@ -157,15 +167,15 @@ class ChatRepository(
                     mapOf(
                         "userId" to uid,
                         "handle" to handle,
-                        "displayName" to displayName,
+                        "displayName" to resolvedDisplayName,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
                 recordWrite()
-            } else {
+            } else if (existingHandle.getString("displayName") != resolvedDisplayName) {
                 handleRef.update(
                     mapOf(
-                        "displayName" to displayName,
+                        "displayName" to resolvedDisplayName,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
@@ -176,13 +186,17 @@ class ChatRepository(
 
             val refreshed = existingUser.takeIf { it.exists() }
                 ?.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                ?.copy(displayName = displayName, fcmToken = cleanToken ?: existingUser.getString("fcmToken"))
+                ?.copy(
+                    displayName = resolvedDisplayName,
+                    fcmToken = cleanToken ?: existingUser.getString("fcmToken")
+                )
                 ?: UserProfile(
                     id = uid,
                     userId = uid,
                     handle = handle,
-                    displayName = displayName,
+                    displayName = resolvedDisplayName,
                     email = cleanEmail,
+                    showEmail = false,
                     fcmToken = cleanToken,
                     notificationsEnabled = true
                 )
@@ -191,6 +205,144 @@ class ChatRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateTelegramProfile(
+        displayName: String,
+        rawUsername: String?,
+        rawBio: String?,
+        showEmail: Boolean,
+        currentProfile: UserProfile?
+    ): Result<UserProfile> {
+        var path = "users/unknown"
+        return try {
+            val uid = requireUserId()
+            path = "users/$uid"
+
+            val cleanDisplayName = displayName.trim().take(60)
+            require(cleanDisplayName.isNotEmpty()) { "Nama tampilan wajib diisi." }
+
+            val cleanUsername = rawUsername
+                ?.trim()
+                ?.removePrefix("@")
+                ?.lowercase()
+                ?.takeIf { it.isNotEmpty() }
+
+            if (cleanUsername != null) {
+                require(cleanUsername.length in 4..24 && cleanUsername.matches(Regex("^[a-z0-9_]+$"))) {
+                    "Username harus 4-24 karakter (huruf kecil, angka, atau _)."
+                }
+            }
+
+            val cleanBio = rawBio?.trim()?.takeIf { it.isNotEmpty() }?.take(140)
+            val immutableHandle = currentProfile?.handle?.takeIf { it.isNotBlank() } ?: generateHandleForUid(uid)
+            val oldUsername = currentProfile?.username?.takeIf { it.isNotBlank() }
+
+            var claimedAlreadyExists = false
+            if (cleanUsername != null && cleanUsername != oldUsername && cleanUsername != immutableHandle) {
+                val targetRef = db.collection("user_handles").document(cleanUsername)
+                val targetSnap = targetRef.get().await()
+                recordSnapshotRead(targetSnap.metadata.isFromCache, 1)
+                if (targetSnap.exists()) {
+                    val ownerUid = targetSnap.getString("userId")
+                    if (ownerUid != uid) {
+                        return Result.failure(IllegalArgumentException("Username @$cleanUsername sudah dipakai pengguna lain."))
+                    }
+                    claimedAlreadyExists = true
+                }
+            }
+
+            var writeCount = 0L
+            db.runBatch { batch ->
+                val userRef = db.collection("users").document(uid)
+                val userUpdate = linkedMapOf<String, Any>(
+                    "displayName" to cleanDisplayName,
+                    "showEmail" to showEmail,
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                    "username" to (cleanUsername ?: FieldValue.delete()),
+                    "bio" to (cleanBio ?: FieldValue.delete())
+                )
+                batch.update(userRef, userUpdate)
+                writeCount++
+
+                val displayNameChanged = cleanDisplayName != currentProfile?.displayName
+                if (displayNameChanged) {
+                    batch.update(
+                        db.collection("user_handles").document(immutableHandle),
+                        mapOf(
+                            "displayName" to cleanDisplayName,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    writeCount++
+                }
+
+                if (oldUsername != null && oldUsername != cleanUsername && oldUsername != immutableHandle) {
+                    batch.delete(db.collection("user_handles").document(oldUsername))
+                    writeCount++
+                }
+
+                if (cleanUsername != null && cleanUsername != immutableHandle) {
+                    val usernameRef = db.collection("user_handles").document(cleanUsername)
+                    if (cleanUsername != oldUsername && !claimedAlreadyExists) {
+                        batch.set(
+                            usernameRef,
+                            mapOf(
+                                "userId" to uid,
+                                "handle" to cleanUsername,
+                                "displayName" to cleanDisplayName,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                        writeCount++
+                    } else if (displayNameChanged || claimedAlreadyExists) {
+                        batch.update(
+                            usernameRef,
+                            mapOf(
+                                "displayName" to cleanDisplayName,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                        writeCount++
+                    }
+                }
+            }.await()
+            recordWrite(writeCount)
+
+            val updatedProfile = (currentProfile ?: UserProfile(id = uid, userId = uid, handle = immutableHandle)).copy(
+                displayName = cleanDisplayName,
+                username = cleanUsername,
+                bio = cleanBio,
+                showEmail = showEmail
+            )
+            Result.success(updatedProfile)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateShowEmail(showEmail: Boolean): Result<Unit> {
+        var path = "users/unknown"
+        return try {
+            val uid = requireUserId()
+            path = "users/$uid"
+            db.collection("users").document(uid).update(
+                mapOf(
+                    "showEmail" to showEmail,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            recordWrite()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
             Result.failure(e)
         }
     }
@@ -369,19 +521,19 @@ class ChatRepository(
     }
 
     suspend fun lookupHandle(rawHandle: String): Result<UserHandle> {
-        val cleanHandle = rawHandle.trim().lowercase()
+        val cleanHandle = rawHandle.trim().removePrefix("@").lowercase()
         val path = "user_handles/$cleanHandle"
         return try {
             requireUserId()
             require(cleanHandle.length in 4..32 && cleanHandle.matches(Regex("^[a-zA-Z0-9_]+$"))) {
-                "Format Exynos ID tidak valid (contoh: exy_ab12cd34)."
+                "Format @username atau Exynos ID tidak valid (contoh: @kevin atau exy_ab12cd34)."
             }
             val snap = db.collection("user_handles").document(cleanHandle).get().await()
             recordSnapshotRead(snap.metadata.isFromCache, 1)
             val found = snap.toObject(
                 UserHandle::class.java,
                 DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-            ) ?: return Result.failure(IllegalArgumentException("Pengguna dengan Exynos ID '$cleanHandle' tidak ditemukan."))
+            ) ?: return Result.failure(IllegalArgumentException("Pengguna '$cleanHandle' tidak ditemukan."))
             Result.success(found)
         } catch (e: CancellationException) {
             throw e

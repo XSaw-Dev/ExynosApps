@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DataSaverOff
+import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -81,6 +82,8 @@ import com.example.data.model.UiState
 import com.example.ui.auth.signOut
 import com.example.ui.viewmodel.ExynosViewModel
 import com.example.util.formatBytes
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.CoroutineScope
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -114,6 +117,7 @@ fun ExynosHomeScreen(
     val hasMoreOlderMessages by viewModel.hasMoreOlderMessages.collectAsStateWithLifecycle()
     val isLoadingOlderMessages by viewModel.isLoadingOlderMessages.collectAsStateWithLifecycle()
     val serverLoadMetrics by viewModel.serverLoadMetrics.collectAsStateWithLifecycle()
+    val isSavingProfile by viewModel.isSavingProfile.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
@@ -222,6 +226,18 @@ fun ExynosHomeScreen(
                             label = { Text(stringResource(R.string.tab_data_saver)) },
                             modifier = Modifier.testTag("nav_rail_data_saver")
                         )
+                        NavigationRailItem(
+                            selected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                            icon = {
+                                Icon(
+                                    imageVector = if (selectedTab == 2) Icons.Filled.Person else Icons.Outlined.PersonOutline,
+                                    contentDescription = stringResource(R.string.tab_profile)
+                                )
+                            },
+                            label = { Text(stringResource(R.string.tab_profile)) },
+                            modifier = Modifier.testTag("nav_rail_profile")
+                        )
                     }
                     VerticalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
                 }
@@ -254,11 +270,19 @@ fun ExynosHomeScreen(
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Column {
                                         Text(
-                                            text = if (selectedTab == 0) stringResource(R.string.app_name) else stringResource(R.string.tab_data_saver),
+                                            text = when (selectedTab) {
+                                                0 -> stringResource(R.string.app_name)
+                                                1 -> stringResource(R.string.tab_data_saver)
+                                                else -> stringResource(R.string.tab_profile)
+                                            },
                                             style = MaterialTheme.typography.titleLarge
                                         )
                                         Text(
-                                            text = settings.compressionPreset.title,
+                                            text = if (selectedTab == 2) {
+                                                userProfile?.atUsername ?: "Profil Telegram • Tanpa Foto"
+                                            } else {
+                                                settings.compressionPreset.title
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.secondary
                                         )
@@ -322,6 +346,18 @@ fun ExynosHomeScreen(
                                     },
                                     label = { Text(stringResource(R.string.tab_data_saver)) },
                                     modifier = Modifier.testTag("nav_bar_data_saver")
+                                )
+                                NavigationBarItem(
+                                    selected = selectedTab == 2,
+                                    onClick = { selectedTab = 2 },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selectedTab == 2) Icons.Filled.Person else Icons.Outlined.PersonOutline,
+                                            contentDescription = stringResource(R.string.tab_profile)
+                                        )
+                                    },
+                                    label = { Text(stringResource(R.string.tab_profile)) },
+                                    modifier = Modifier.testTag("nav_bar_profile")
                                 )
                             }
                         }
@@ -387,6 +423,32 @@ fun ExynosHomeScreen(
                             onLowServerLoadChanged = viewModel::setLowServerLoadMode,
                             onNotificationsChanged = viewModel::setNotificationsEnabled,
                             onRefreshFcmToken = viewModel::refreshFcmToken,
+                            onSignOut = {
+                                viewModel.selectConversation(null)
+                                signOut(credentialManager, appScope)
+                            },
+                            modifier = Modifier.padding(innerPadding)
+                        )
+                    } else if (selectedTab == 2) {
+                        val firebaseUser = remember { Firebase.auth.currentUser }
+                        ProfileScreen(
+                            userProfile = userProfile,
+                            fallbackHandle = "exy_${viewModel.currentUserId.filter { it.isLetterOrDigit() }.lowercase().take(8)}",
+                            fallbackEmail = firebaseUser?.email,
+                            fallbackName = firebaseUser?.displayName,
+                            settings = settings,
+                            conversationCount = conversationsList.size,
+                            isSavingProfile = isSavingProfile,
+                            onToggleShowEmail = viewModel::setShowEmail,
+                            onSaveProfile = { displayName, username, bio, showEmail, onDone ->
+                                viewModel.saveTelegramProfile(
+                                    displayName = displayName,
+                                    username = username,
+                                    bio = bio,
+                                    showEmail = showEmail,
+                                    onSuccess = onDone
+                                )
+                            },
                             onSignOut = {
                                 viewModel.selectConversation(null)
                                 signOut(credentialManager, appScope)
