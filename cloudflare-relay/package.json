@@ -1,0 +1,14 @@
+{
+  "name": "exynosgram-cloudflare-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ExynosGram Store-and-Forward WebSocket Relay & Call Signaling on Cloudflare Workers + SQLite Durable Objects (Free Tier)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail"
+  },
+  "devDependencies": {
+    "wrangler": "^3.109.0"
+  }
+}

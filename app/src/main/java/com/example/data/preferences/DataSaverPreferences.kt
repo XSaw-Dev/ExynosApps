@@ -24,7 +24,11 @@ data class DataSaverSettings(
     val totalOriginalBytes: Long = 0L,
     val totalCompressedBytes: Long = 0L,
     val fcmToken: String? = null,
-    val lastSyncedProfileKey: String? = null
+    val lastSyncedProfileKey: String? = null,
+    val adminCloudflareRelayUrl: String = "",
+    val adminLivekitUrl: String = "",
+    val adminLivekitApiKey: String = "",
+    val adminLivekitApiSecret: String = ""
 ) {
     val savedBytes: Long
         get() = (totalOriginalBytes - totalCompressedBytes).coerceAtLeast(0L)
@@ -46,7 +50,11 @@ class DataSaverPreferences(context: Context) {
             totalOriginalBytes = prefs[KEY_ORIGINAL_BYTES] ?: 0L,
             totalCompressedBytes = prefs[KEY_COMPRESSED_BYTES] ?: 0L,
             fcmToken = prefs[KEY_FCM_TOKEN],
-            lastSyncedProfileKey = prefs[KEY_LAST_SYNCED_PROFILE]
+            lastSyncedProfileKey = prefs[KEY_LAST_SYNCED_PROFILE],
+            adminCloudflareRelayUrl = prefs[KEY_ADMIN_CLOUDFLARE_URL].orEmpty(),
+            adminLivekitUrl = prefs[KEY_ADMIN_LIVEKIT_URL].orEmpty(),
+            adminLivekitApiKey = prefs[KEY_ADMIN_LIVEKIT_KEY].orEmpty(),
+            adminLivekitApiSecret = prefs[KEY_ADMIN_LIVEKIT_SECRET].orEmpty()
         )
     }
 
@@ -96,6 +104,29 @@ class DataSaverPreferences(context: Context) {
         }
     }
 
+    suspend fun saveAdminConfig(
+        cloudflareRelayUrl: String,
+        livekitUrl: String,
+        livekitApiKey: String,
+        livekitApiSecret: String
+    ) {
+        dataStore.edit { prefs ->
+            prefs[KEY_ADMIN_CLOUDFLARE_URL] = cloudflareRelayUrl.trim()
+            prefs[KEY_ADMIN_LIVEKIT_URL] = livekitUrl.trim()
+            prefs[KEY_ADMIN_LIVEKIT_KEY] = livekitApiKey.trim()
+            prefs[KEY_ADMIN_LIVEKIT_SECRET] = livekitApiSecret.trim()
+        }
+    }
+
+    suspend fun clearAdminConfig() {
+        dataStore.edit { prefs ->
+            prefs.remove(KEY_ADMIN_CLOUDFLARE_URL)
+            prefs.remove(KEY_ADMIN_LIVEKIT_URL)
+            prefs.remove(KEY_ADMIN_LIVEKIT_KEY)
+            prefs.remove(KEY_ADMIN_LIVEKIT_SECRET)
+        }
+    }
+
     private companion object {
         val KEY_PRESET = stringPreferencesKey("compression_preset")
         val KEY_TAP_TO_LOAD = booleanPreferencesKey("tap_to_load_images")
@@ -105,5 +136,9 @@ class DataSaverPreferences(context: Context) {
         val KEY_COMPRESSED_BYTES = longPreferencesKey("total_compressed_bytes")
         val KEY_FCM_TOKEN = stringPreferencesKey("fcm_token")
         val KEY_LAST_SYNCED_PROFILE = stringPreferencesKey("last_synced_profile_key")
+        val KEY_ADMIN_CLOUDFLARE_URL = stringPreferencesKey("admin_cloudflare_url")
+        val KEY_ADMIN_LIVEKIT_URL = stringPreferencesKey("admin_livekit_url")
+        val KEY_ADMIN_LIVEKIT_KEY = stringPreferencesKey("admin_livekit_key")
+        val KEY_ADMIN_LIVEKIT_SECRET = stringPreferencesKey("admin_livekit_secret")
     }
 }

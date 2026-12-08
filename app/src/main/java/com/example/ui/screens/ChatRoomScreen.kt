@@ -133,8 +133,10 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.ActiveCallSession
 import com.example.data.model.ChatMessage
 import com.example.data.model.Conversation
+import com.example.data.model.FounderRegistry
 import com.example.data.model.TransportMode
 import com.example.data.model.UiState
+import com.example.ui.components.VerifiedBadge
 import com.example.util.CompressedImageResult
 import com.example.util.ImageMemoryCache
 import com.example.util.formatBytes
@@ -326,6 +328,16 @@ fun ChatRoomScreen(
                             } else Modifier
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                val isChatWithFounder = remember(conversation, currentUserId) {
+                                    val partnerUid = conversation.memberUids.firstOrNull { it != currentUserId }
+                                    val partnerName = conversation.memberNames[partnerUid] ?: conversation.title
+                                    FounderRegistry.isVerified(
+                                        uid = partnerUid,
+                                        handle = partnerName,
+                                        name = partnerName
+                                    ) || (partnerUid != null && partnerUid == FounderRegistry.founderUid) ||
+                                    conversation.memberNames.values.any { it.contains("gwceonih", ignoreCase = true) }
+                                }
                                 Text(
                                     text = conversation.displayTitle(currentUserId),
                                     style = MaterialTheme.typography.titleMedium,
@@ -334,6 +346,10 @@ fun ChatRoomScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false)
                                 )
+                                if (isChatWithFounder) {
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    VerifiedBadge(size = 18.dp)
+                                }
                                 if (isBluetoothChat) {
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Surface(
@@ -665,12 +681,27 @@ fun ChatRoomScreen(
                                 )
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Pesan Disematkan • ${pinned.senderName}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
+                                    val isPinnedSenderVerified = remember(pinned.senderId, pinned.senderName) {
+                                        FounderRegistry.isVerified(
+                                            uid = pinned.senderId,
+                                            handle = pinned.senderName,
+                                            name = pinned.senderName
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = "Pesan Disematkan • ${pinned.senderName}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        if (isPinnedSenderVerified) {
+                                            VerifiedBadge(size = 13.dp)
+                                        }
+                                    }
                                     Text(
                                         text = if (pinned.type == "IMAGE" && pinned.text.isBlank()) "📷 Foto WebP" else pinned.text,
                                         style = MaterialTheme.typography.bodySmall,
@@ -1525,12 +1556,27 @@ private fun SwipeableMessageRow(
             ) {
                 Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
                     if (showSenderName) {
-                        Text(
-                            text = message.senderName,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        val isSenderVerified = remember(message.senderId, message.senderName) {
+                            FounderRegistry.isVerified(
+                                uid = message.senderId,
+                                handle = message.senderName,
+                                name = message.senderName
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = message.senderName,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (isSenderVerified) {
+                                VerifiedBadge(size = 14.dp)
+                            }
+                        }
                         Spacer(modifier = Modifier.height(3.dp))
                     }
 

@@ -65,6 +65,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.model.Conversation
+import com.example.data.model.FounderRegistry
+import com.example.ui.components.FounderChip
+import com.example.ui.components.VerifiedBadge
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -385,11 +388,16 @@ fun GroupModerationSheet(
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 conversation.memberUids.forEach { memberUid ->
                     val name = conversation.memberNames[memberUid] ?: memberUid.take(10)
+                    val isFounderMember = FounderRegistry.isVerified(
+                        uid = memberUid,
+                        handle = name,
+                        name = name
+                    ) || (memberUid == FounderRegistry.founderUid) || name.contains("gwceonih", ignoreCase = true)
                     val memberIsOwner = conversation.isOwner(memberUid)
                     val memberIsAdmin = conversation.isAdmin(memberUid)
                     val memberIsMuted = conversation.isMuted(memberUid)
                     val isSelf = memberUid == currentUserId
-                    val canModerateTarget = !isSelf && !memberIsOwner && (isOwner || (isAdmin && !memberIsAdmin))
+                    val canModerateTarget = !isSelf && !memberIsOwner && !isFounderMember && (isOwner || (isAdmin && !memberIsAdmin))
 
                     var menuExpanded by remember(memberUid) { mutableStateOf(false) }
 
@@ -410,7 +418,7 @@ fun GroupModerationSheet(
                                     .size(38.dp)
                                     .clip(CircleShape)
                                     .background(
-                                        if (memberIsOwner || memberIsAdmin) {
+                                        if (isFounderMember || memberIsOwner || memberIsAdmin) {
                                             MaterialTheme.colorScheme.primaryContainer
                                         } else {
                                             MaterialTheme.colorScheme.secondaryContainer
@@ -437,6 +445,10 @@ fun GroupModerationSheet(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    if (isFounderMember) {
+                                        VerifiedBadge(size = 14.dp)
+                                        FounderChip(label = "Founder")
+                                    }
                                     if (memberIsOwner) {
                                         RoleChip(label = "Pemilik", highlight = true)
                                     } else if (memberIsAdmin) {

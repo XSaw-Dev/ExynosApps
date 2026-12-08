@@ -15,10 +15,13 @@ import com.example.bluetooth.BluetoothWirePacket
 import com.example.calls.CallConnectionStatus
 import com.example.calls.CallSessionUiState
 import com.example.calls.LiveKitCallController
+import com.example.config.EffectiveEndpointConfig
+import com.example.config.RuntimeEndpointConfig
 import com.example.data.model.ActiveCallSession
 import com.example.data.model.ChatMessage
 import com.example.data.model.CompressionPreset
 import com.example.data.model.Conversation
+import com.example.data.model.RelayPurgeDirective
 import com.example.data.model.TransportMode
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
@@ -26,6 +29,8 @@ import com.example.data.preferences.DataSaverPreferences
 import com.example.data.preferences.DataSaverSettings
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.ServerLoadMetrics
+import com.example.network.CloudflareRelayClient
+import com.example.network.CloudflareRelayEvent
 import com.example.notifications.NotificationHelper
 import io.livekit.android.room.Room
 import com.example.util.CompressedImageResult
@@ -172,6 +177,18 @@ class ExynosViewModel(
                 initialValue = UiState.Loading
             )
 
+    val cloudflareClient = CloudflareRelayClient()
+    val cloudflareConnectedRooms: StateFlow<Int> = cloudflareClient.connectedRoomsCount
+
+    private val _effectiveEndpointConfig = MutableStateFlow(RuntimeEndpointConfig.snapshot())
+    val effectiveEndpointConfig: StateFlow<EffectiveEndpointConfig> = _effectiveEndpointConfig.asStateFlow()
+
+    private val _adminHealthTestStatus = MutableStateFlow<String?>(null)
+    val adminHealthTestStatus: StateFlow<String?> = _adminHealthTestStatus.asStateFlow()
+
+    private val _isTestingAdminEndpoint = MutableStateFlow(false)
+    val isTestingAdminEndpoint: StateFlow<Boolean> = _isTestingAdminEndpoint.asStateFlow()
+
     val callController = LiveKitCallController(appContext, currentUserId)
     val callUiState: StateFlow<CallSessionUiState> = callController.uiState
     val liveKitRoom: StateFlow<Room?> = callController.activeRoom
@@ -210,8 +227,10 @@ class ExynosViewModel(
     private var lastBtConnectedAddress: String? = null
 
     init {
+        observeRuntimeEndpointConfig()
         bootstrapUserSession()
         startRemoteRelayConversationSync()
+        observeCloudflareEvents()
         observeRelayConsumers()
         observeCallSignalingWorkers()
         observeIncomingCallAlerts()
@@ -219,10 +238,21 @@ class ExynosViewModel(
         observeIncomingMessageAlerts()
     }
 
+    private fun observeRuntimeEndpointConfig() {
+        viewModelScope.launch {
+            preferences.settingsFlow.collect { settings ->
+                RuntimeEndpointConfig.applySettings(settings)
+                _effectiveEndpointConfig.value = RuntimeEndpointConfig.snapshot()
+            }
+        }
+    }
+
     private fun bootstrapUserSession() {
         viewModelScope.launch {
             val user = Firebase.auth.currentUser ?: return@launch
             val savedSettings = preferences.settingsFlow.first()
+            RuntimeEndpointConfig.applySettings(savedSettings)
+            _effectiveEndpointConfig.value = RuntimeEndpointConfig.snapshot()
             val token = try {
                 FirebaseMessaging.getInstance().token.await()
             } catch (e: Exception) {
@@ -278,57 +308,143 @@ class ExynosViewModel(
         }
     }
 
+    private fun observeCloudflareEvents() {
+        viewModelScope.launch {
+            cloudflareClient.incomingEvents.collect { event ->
+                when (event) {
+                    is CloudflareRelayEvent.IncomingMessage -> {
+                        if (event.message.senderId != currentUserId) {
+                            repository.saveCloudflareIncomingMessage(
+                                userId = currentUserId,
+                                message = event.message,
+                                isActiveChat = _activeConversationId.value == event.conversationId
+                            )
+                            cloudflareClient.ackPacket(event.conversationId, event.packetId)
+                        }
+                    }
+
+                    is CloudflareRelayEvent.IncomingPurge -> {
+                        if (event.directive.actorId != currentUserId) {
+                            repository.applyCloudflarePurgeDirective(
+                                userId = currentUserId,
+                                directive = event.directive
+                            )
+                            cloudflareClient.ackPacket(event.conversationId, event.packetId)
+                        }
+                    }
+
+                    is CloudflareRelayEvent.IncomingReaction -> {
+                        if (event.reactorUid != currentUserId) {
+                            repository.applyRemoteReaction(
+                                ownerUid = currentUserId,
+                                messageId = event.messageId,
+                                reactorUid = event.reactorUid,
+                                emoji = event.emoji
+                            )
+                            cloudflareClient.ackPacket(event.conversationId, event.packetId)
+                        }
+                    }
+
+                    is CloudflareRelayEvent.MessageSentOk -> Unit
+
+                    is CloudflareRelayEvent.MessageClearedFromServer -> {
+                        repository.markLocalMessageServerCleared(
+                            userId = currentUserId,
+                            messageId = event.packetId
+                        )
+                    }
+
+                    is CloudflareRelayEvent.CallStateUpdated -> {
+                        val current = _activeCallsByConvId.value.toMutableMap()
+                        val session = event.session
+                        if (session == null || session.participantUids.isEmpty()) {
+                            current.remove(event.conversationId)
+                            _locallyIgnoredCallIds.value = _locallyIgnoredCallIds.value - event.conversationId
+                            NotificationHelper.cancelIncomingCallNotification(appContext, event.conversationId)
+                        } else {
+                            current[event.conversationId] = session
+                        }
+                        _activeCallsByConvId.value = current
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Store-and-Forward Relay & Zero-Trace Purge workers:
-     * 1. Downloads incoming messages into Room and deletes them from server relay.
-     * 2. Executes DELETE_MSG / CLEAR_ALL / DELETE_BY_SENDER purges when offline peers reconnect.
+     * - When Cloudflare Workers Durable Objects endpoint is configured, routes via WebSocket Hibernation
+     *   so Firestore stays completely idle (0 reads/writes during chat & purges).
+     * - Automatically falls back to Firestore relay when Cloudflare endpoint is unconfigured.
      */
     private fun observeRelayConsumers() {
         viewModelScope.launch {
-            combine(conversationsState, _activeConversationId) { convState, activeId ->
+            combine(
+                conversationsState,
+                _activeConversationId,
+                effectiveEndpointConfig
+            ) { convState, activeId, config ->
                 val list = (convState as? UiState.Success)?.data.orEmpty()
                     .filter { it.type != "BLUETOOTH" && !it.id.startsWith("bt_") }
                 val active = list.firstOrNull { it.id == activeId }
                 val others = list.filter { it.id != activeId }.take(8)
-                listOfNotNull(active) + others
+                Triple(listOfNotNull(active) + others, config.isCloudflareConfigured, config.cloudflareRelayUrl)
             }
                 .distinctUntilChanged { a, b ->
-                    a.map { it.id to it.memberUids.size } == b.map { it.id to it.memberUids.size }
+                    a.first.map { it.id to it.memberUids.size } == b.first.map { it.id to it.memberUids.size } &&
+                        a.second == b.second &&
+                        a.third == b.third
                 }
-                .collect { targets ->
-                    val targetMap = targets.associateBy { it.id }
-                    val toCancel = activeRelayJobs.keys.filter { it !in targetMap }
-                    toCancel.forEach { id ->
-                        activeRelayJobs.remove(id)?.cancel()
-                        activePurgeJobs.remove(id)?.cancel()
-                    }
-                    targets.forEach { conv ->
-                        if (activeRelayJobs[conv.id]?.isActive != true) {
-                            activeRelayJobs[conv.id] = viewModelScope.launch {
-                                repository.syncAndConsumeRelayMessages(
-                                    userId = currentUserId,
-                                    conversationId = conv.id,
-                                    memberUids = conv.memberUids
-                                )
-                                    .catch { err ->
-                                        if (err is CancellationException) throw err
-                                        Log.w(TAG, "Relay stream paused for ${conv.id}: ${err.message}")
-                                    }
-                                    .collect { /* consumed to Room + deleted from Firestore */ }
-                            }
+                .collect { (targets, useCloudflare, cfUrl) ->
+                    if (useCloudflare) {
+                        // Cancel Firestore transit listeners so Firestore stays idle
+                        activeRelayJobs.values.forEach { it.cancel() }
+                        activeRelayJobs.clear()
+                        activePurgeJobs.values.forEach { it.cancel() }
+                        activePurgeJobs.clear()
+
+                        cloudflareClient.syncRoomSockets(
+                            endpointUrl = cfUrl,
+                            uid = currentUserId,
+                            displayName = currentDisplayName(),
+                            conversationIds = targets.map { it.id }
+                        )
+                    } else {
+                        cloudflareClient.closeAll()
+                        val targetMap = targets.associateBy { it.id }
+                        val toCancel = activeRelayJobs.keys.filter { it !in targetMap }
+                        toCancel.forEach { id ->
+                            activeRelayJobs.remove(id)?.cancel()
+                            activePurgeJobs.remove(id)?.cancel()
                         }
-                        if (activePurgeJobs[conv.id]?.isActive != true) {
-                            activePurgeJobs[conv.id] = viewModelScope.launch {
-                                repository.syncAndConsumePurgeDirectives(
-                                    userId = currentUserId,
-                                    conversationId = conv.id,
-                                    memberUids = conv.memberUids
-                                )
-                                    .catch { err ->
-                                        if (err is CancellationException) throw err
-                                        Log.w(TAG, "Purge stream paused for ${conv.id}: ${err.message}")
-                                    }
-                                    .collect { /* auto-wiped local vault */ }
+                        targets.forEach { conv ->
+                            if (activeRelayJobs[conv.id]?.isActive != true) {
+                                activeRelayJobs[conv.id] = viewModelScope.launch {
+                                    repository.syncAndConsumeRelayMessages(
+                                        userId = currentUserId,
+                                        conversationId = conv.id,
+                                        memberUids = conv.memberUids
+                                    )
+                                        .catch { err ->
+                                            if (err is CancellationException) throw err
+                                            Log.w(TAG, "Relay stream paused for ${conv.id}: ${err.message}")
+                                        }
+                                        .collect { /* consumed to Room + deleted from Firestore */ }
+                                }
+                            }
+                            if (activePurgeJobs[conv.id]?.isActive != true) {
+                                activePurgeJobs[conv.id] = viewModelScope.launch {
+                                    repository.syncAndConsumePurgeDirectives(
+                                        userId = currentUserId,
+                                        conversationId = conv.id,
+                                        memberUids = conv.memberUids
+                                    )
+                                        .catch { err ->
+                                            if (err is CancellationException) throw err
+                                            Log.w(TAG, "Purge stream paused for ${conv.id}: ${err.message}")
+                                        }
+                                        .collect { /* auto-wiped local vault */ }
+                                }
                             }
                         }
                     }
@@ -338,39 +454,51 @@ class ExynosViewModel(
 
     private fun observeCallSignalingWorkers() {
         viewModelScope.launch {
-            combine(conversationsState, _activeConversationId) { convState, activeId ->
+            combine(
+                conversationsState,
+                _activeConversationId,
+                effectiveEndpointConfig
+            ) { convState, activeId, config ->
                 val list = (convState as? UiState.Success)?.data.orEmpty()
                     .filter { it.type != "BLUETOOTH" && !it.id.startsWith("bt_") }
                 val active = list.firstOrNull { it.id == activeId }
                 val others = list.filter { it.id != activeId }.take(10)
-                listOfNotNull(active) + others
+                (listOfNotNull(active) + others) to config.isCloudflareConfigured
             }
-                .distinctUntilChanged { a, b -> a.map { it.id } == b.map { it.id } }
-                .collect { targets ->
-                    val targetIds = targets.map { it.id }.toSet()
-                    val toCancel = activeCallJobs.keys.filter { it !in targetIds }
-                    toCancel.forEach { id ->
-                        activeCallJobs.remove(id)?.cancel()
-                        _activeCallsByConvId.value = _activeCallsByConvId.value - id
-                    }
-                    targets.forEach { conv ->
-                        if (activeCallJobs[conv.id]?.isActive != true) {
-                            activeCallJobs[conv.id] = viewModelScope.launch {
-                                repository.observeActiveCall(conv.id)
-                                    .catch { err ->
-                                        if (err is CancellationException) throw err
-                                    }
-                                    .collect { session ->
-                                        val current = _activeCallsByConvId.value.toMutableMap()
-                                        if (session == null) {
-                                            current.remove(conv.id)
-                                            _locallyIgnoredCallIds.value = _locallyIgnoredCallIds.value - conv.id
-                                            NotificationHelper.cancelIncomingCallNotification(appContext, conv.id)
-                                        } else {
-                                            current[conv.id] = session
+                .distinctUntilChanged { a, b ->
+                    a.first.map { it.id } == b.first.map { it.id } && a.second == b.second
+                }
+                .collect { (targets, useCloudflare) ->
+                    if (useCloudflare) {
+                        // Call signaling uses Cloudflare Durable Object room WebSocket
+                        activeCallJobs.values.forEach { it.cancel() }
+                        activeCallJobs.clear()
+                    } else {
+                        val targetIds = targets.map { it.id }.toSet()
+                        val toCancel = activeCallJobs.keys.filter { it !in targetIds }
+                        toCancel.forEach { id ->
+                            activeCallJobs.remove(id)?.cancel()
+                            _activeCallsByConvId.value = _activeCallsByConvId.value - id
+                        }
+                        targets.forEach { conv ->
+                            if (activeCallJobs[conv.id]?.isActive != true) {
+                                activeCallJobs[conv.id] = viewModelScope.launch {
+                                    repository.observeActiveCall(conv.id)
+                                        .catch { err ->
+                                            if (err is CancellationException) throw err
                                         }
-                                        _activeCallsByConvId.value = current
-                                    }
+                                        .collect { session ->
+                                            val current = _activeCallsByConvId.value.toMutableMap()
+                                            if (session == null) {
+                                                current.remove(conv.id)
+                                                _locallyIgnoredCallIds.value = _locallyIgnoredCallIds.value - conv.id
+                                                NotificationHelper.cancelIncomingCallNotification(appContext, conv.id)
+                                            } else {
+                                                current[conv.id] = session
+                                            }
+                                            _activeCallsByConvId.value = current
+                                        }
+                                }
                             }
                         }
                     }
@@ -864,6 +992,79 @@ class ExynosViewModel(
                     .onFailure { e ->
                         _statusBanner.value = e.localizedMessage ?: "Gagal mengirim via Bluetooth"
                     }
+            } else if (RuntimeEndpointConfig.isCloudflareConfigured() && !isBtConversation) {
+                val msgId = UUID.randomUUID().toString()
+                val nowMs = System.currentTimeMillis()
+                val replyPreview = replyTarget?.let {
+                    if (it.type == "IMAGE" && it.text.isBlank()) "📷 Foto" else it.text
+                }?.take(120)
+                val memberCount = currentConversationMemberCount(conversationId)
+
+                val localMsg = if (pendingImg != null) {
+                    val cleanCaption = text.trim().take(2000)
+                    ChatMessage(
+                        id = msgId,
+                        conversationId = conversationId,
+                        senderId = currentUserId,
+                        senderName = senderName,
+                        type = "IMAGE",
+                        text = cleanCaption,
+                        imageData = pendingImg.base64Data,
+                        imageWidth = pendingImg.width.toLong(),
+                        imageHeight = pendingImg.height.toLong(),
+                        originalBytes = pendingImg.originalBytes,
+                        compressedBytes = pendingImg.compressedBytes.toLong(),
+                        replyToId = replyTarget?.id,
+                        replyToSender = replyTarget?.senderName,
+                        replyToText = replyPreview,
+                        downloadedBy = listOf(currentUserId),
+                        transport = "RELAY",
+                        serverCleared = false,
+                        createdAt = Timestamp(Date(nowMs))
+                    )
+                } else {
+                    val cleanText = text.trim().take(4000)
+                    ChatMessage(
+                        id = msgId,
+                        conversationId = conversationId,
+                        senderId = currentUserId,
+                        senderName = senderName,
+                        type = "TEXT",
+                        text = cleanText,
+                        replyToId = replyTarget?.id,
+                        replyToSender = replyTarget?.senderName,
+                        replyToText = replyPreview,
+                        downloadedBy = listOf(currentUserId),
+                        transport = "RELAY",
+                        serverCleared = false,
+                        createdAt = Timestamp(Date(nowMs))
+                    )
+                }
+
+                val previewText = if (localMsg.type == "IMAGE") {
+                    if (localMsg.text.isNotBlank()) "📷 ${localMsg.text}" else "📷 Foto (${pendingImg?.compressedKbLabel ?: "WebP"})"
+                } else {
+                    localMsg.text
+                }
+
+                repository.saveLocalRelayOutgoingMessage(currentUserId, localMsg, previewText)
+                val dispatched = cloudflareClient.sendMessage(
+                    conversationId = conversationId,
+                    memberCount = memberCount,
+                    message = localMsg
+                )
+                if (dispatched) {
+                    if (pendingImg != null) {
+                        preferences.recordImageSavings(
+                            originalBytes = pendingImg.originalBytes,
+                            compressedBytes = pendingImg.compressedBytes.toLong()
+                        )
+                        _pendingCompressedImage.value = null
+                    }
+                    _replyingTo.value = null
+                } else {
+                    _statusBanner.value = "Gagal mengirim lewat relay Cloudflare. Periksa URL Worker."
+                }
             } else {
                 val result = if (pendingImg != null) {
                     repository.sendImageMessage(conversationId, senderName, text, pendingImg, replyTarget).also { res ->
@@ -892,18 +1093,19 @@ class ExynosViewModel(
     }
 
     fun toggleReaction(conversationId: String, message: ChatMessage, emoji: String) {
+        val useCloudflare = RuntimeEndpointConfig.isCloudflareConfigured() && !conversationId.startsWith("bt_")
         viewModelScope.launch {
             repository.toggleReaction(
                 userId = currentUserId,
                 conversationId = conversationId,
                 messageId = message.id,
                 emoji = emoji,
-                transport = message.transport
+                transport = if (useCloudflare) "CLOUDFLARE" else message.transport
             ).onSuccess { updatedMap ->
+                val newEmoji = updatedMap[currentUserId].orEmpty()
                 if (message.transport == "BLUETOOTH" &&
                     bluetoothConnectionState.value is BluetoothConnectionState.Connected
                 ) {
-                    val newEmoji = updatedMap[currentUserId].orEmpty()
                     bluetoothManager.sendPacket(
                         BluetoothWirePacket(
                             kind = "REACTION",
@@ -911,6 +1113,14 @@ class ExynosViewModel(
                             senderId = currentUserId,
                             text = newEmoji
                         )
+                    )
+                } else if (useCloudflare) {
+                    cloudflareClient.sendReaction(
+                        conversationId = conversationId,
+                        memberCount = currentConversationMemberCount(conversationId),
+                        messageId = message.id,
+                        reactorUid = currentUserId,
+                        emoji = newEmoji
                     )
                 }
             }
@@ -936,13 +1146,29 @@ class ExynosViewModel(
                         )
                     )
                 }
-                repository.clearChatForEveryone(conversationId)
-                    .onSuccess {
-                        _statusBanner.value = "Semua riwayat chat dihapus tanpa sisa untuk semua pihak"
-                    }
-                    .onFailure { e ->
-                        _statusBanner.value = e.localizedMessage ?: "Gagal membersihkan riwayat chat"
-                    }
+                if (RuntimeEndpointConfig.isCloudflareConfigured() && !conversationId.startsWith("bt_")) {
+                    repository.clearLocalChatHistory(currentUserId, conversationId)
+                    cloudflareClient.sendPurge(
+                        conversationId = conversationId,
+                        memberCount = currentConversationMemberCount(conversationId),
+                        directive = RelayPurgeDirective(
+                            id = UUID.randomUUID().toString(),
+                            conversationId = conversationId,
+                            action = "CLEAR_ALL",
+                            actorId = currentUserId,
+                            createdAt = Timestamp.now()
+                        )
+                    )
+                    _statusBanner.value = "Semua riwayat chat dihapus tanpa sisa via relay Cloudflare"
+                } else {
+                    repository.clearChatForEveryone(conversationId)
+                        .onSuccess {
+                            _statusBanner.value = "Semua riwayat chat dihapus tanpa sisa untuk semua pihak"
+                        }
+                        .onFailure { e ->
+                            _statusBanner.value = e.localizedMessage ?: "Gagal membersihkan riwayat chat"
+                        }
+                }
             } else {
                 repository.clearLocalChatHistory(currentUserId, conversationId)
                 _statusBanner.value = "Riwayat pesan di HP Anda dibersihkan"
@@ -952,24 +1178,42 @@ class ExynosViewModel(
 
     fun deleteMessage(conversationId: String, messageId: String, forEveryone: Boolean = true) {
         viewModelScope.launch {
-            repository.deleteMessage(conversationId, messageId, forEveryone = forEveryone)
-                .onSuccess {
-                    if (forEveryone &&
-                        conversationId.startsWith("bt_") &&
-                        bluetoothConnectionState.value is BluetoothConnectionState.Connected
-                    ) {
-                        bluetoothManager.sendPacket(
-                            BluetoothWirePacket(
-                                kind = "DELETE",
-                                messageId = messageId,
-                                senderId = currentUserId
-                            )
+            if (RuntimeEndpointConfig.isCloudflareConfigured() && !conversationId.startsWith("bt_")) {
+                repository.deleteLocalMessageAndCache(currentUserId, messageId)
+                if (forEveryone) {
+                    cloudflareClient.sendPurge(
+                        conversationId = conversationId,
+                        memberCount = currentConversationMemberCount(conversationId),
+                        directive = RelayPurgeDirective(
+                            id = UUID.randomUUID().toString(),
+                            conversationId = conversationId,
+                            action = "DELETE_MSG",
+                            actorId = currentUserId,
+                            targetMessageId = messageId,
+                            createdAt = Timestamp.now()
                         )
+                    )
+                }
+            } else {
+                repository.deleteMessage(conversationId, messageId, forEveryone = forEveryone)
+                    .onSuccess {
+                        if (forEveryone &&
+                            conversationId.startsWith("bt_") &&
+                            bluetoothConnectionState.value is BluetoothConnectionState.Connected
+                        ) {
+                            bluetoothManager.sendPacket(
+                                BluetoothWirePacket(
+                                    kind = "DELETE",
+                                    messageId = messageId,
+                                    senderId = currentUserId
+                                )
+                            )
+                        }
                     }
-                }
-                .onFailure { e ->
-                    _statusBanner.value = e.localizedMessage ?: "Gagal menghapus pesan"
-                }
+                    .onFailure { e ->
+                        _statusBanner.value = e.localizedMessage ?: "Gagal menghapus pesan"
+                    }
+            }
         }
     }
 
@@ -977,6 +1221,19 @@ class ExynosViewModel(
         viewModelScope.launch {
             activeRelayJobs.remove(conversationId)?.cancel()
             activePurgeJobs.remove(conversationId)?.cancel()
+            if (RuntimeEndpointConfig.isCloudflareConfigured() && !conversationId.startsWith("bt_")) {
+                cloudflareClient.sendPurge(
+                    conversationId = conversationId,
+                    memberCount = currentConversationMemberCount(conversationId),
+                    directive = RelayPurgeDirective(
+                        id = UUID.randomUUID().toString(),
+                        conversationId = conversationId,
+                        action = "CLEAR_ALL",
+                        actorId = currentUserId,
+                        createdAt = Timestamp.now()
+                    )
+                )
+            }
             repository.deleteConversationCompletely(conversationId)
                 .onSuccess {
                     if (_activeConversationId.value == conversationId) {
@@ -1093,6 +1350,20 @@ class ExynosViewModel(
 
     fun kickMember(conversationId: String, targetUid: String, wipeTheirMessages: Boolean = true) {
         viewModelScope.launch {
+            if (wipeTheirMessages && RuntimeEndpointConfig.isCloudflareConfigured()) {
+                cloudflareClient.sendPurge(
+                    conversationId = conversationId,
+                    memberCount = currentConversationMemberCount(conversationId),
+                    directive = RelayPurgeDirective(
+                        id = UUID.randomUUID().toString(),
+                        conversationId = conversationId,
+                        action = "DELETE_BY_SENDER",
+                        actorId = currentUserId,
+                        targetSenderId = targetUid,
+                        createdAt = Timestamp.now()
+                    )
+                )
+            }
             repository.kickMember(conversationId, targetUid, wipeTheirMessages)
                 .onSuccess {
                     _statusBanner.value = if (wipeTheirMessages) {
@@ -1107,6 +1378,20 @@ class ExynosViewModel(
 
     fun banMember(conversationId: String, targetUid: String) {
         viewModelScope.launch {
+            if (RuntimeEndpointConfig.isCloudflareConfigured()) {
+                cloudflareClient.sendPurge(
+                    conversationId = conversationId,
+                    memberCount = currentConversationMemberCount(conversationId),
+                    directive = RelayPurgeDirective(
+                        id = UUID.randomUUID().toString(),
+                        conversationId = conversationId,
+                        action = "DELETE_BY_SENDER",
+                        actorId = currentUserId,
+                        targetSenderId = targetUid,
+                        createdAt = Timestamp.now()
+                    )
+                )
+            }
             repository.banMember(conversationId, targetUid)
                 .onSuccess {
                     _statusBanner.value = "Anggota diblokir permanen & datanya dibersihkan"
@@ -1127,6 +1412,20 @@ class ExynosViewModel(
         viewModelScope.launch {
             activeRelayJobs.remove(conversationId)?.cancel()
             activePurgeJobs.remove(conversationId)?.cancel()
+            if (wipeMyMessages && RuntimeEndpointConfig.isCloudflareConfigured()) {
+                cloudflareClient.sendPurge(
+                    conversationId = conversationId,
+                    memberCount = currentConversationMemberCount(conversationId),
+                    directive = RelayPurgeDirective(
+                        id = UUID.randomUUID().toString(),
+                        conversationId = conversationId,
+                        action = "DELETE_BY_SENDER",
+                        actorId = currentUserId,
+                        targetSenderId = currentUserId,
+                        createdAt = Timestamp.now()
+                    )
+                )
+            }
             repository.leaveGroup(conversationId, wipeMyMessages)
                 .onSuccess {
                     if (_activeConversationId.value == conversationId) {
@@ -1160,24 +1459,47 @@ class ExynosViewModel(
                 appContext,
                 Manifest.permission.CAMERA
             ) == PackageManager.PERMISSION_GRANTED
+            val safeName = currentDisplayName()
+            val safeTitle = conversation.displayTitle(currentUserId).trim().ifBlank { "Panggilan" }.take(80)
+            val convType = if (conversation.type == "GROUP") "GROUP" else "DIRECT"
+            val roomName = ChatRepository.buildLiveKitRoomName(conversation.id)
 
-            repository.startOrJoinCallSession(
-                conversation = conversation,
-                withVideo = withVideo,
-                displayName = currentDisplayName()
-            ).onSuccess { session ->
+            if (RuntimeEndpointConfig.isCloudflareConfigured()) {
+                cloudflareClient.sendCallStartOrJoin(
+                    conversation = conversation,
+                    withVideo = withVideo,
+                    uid = currentUserId,
+                    roomName = roomName
+                )
                 callController.joinRoom(
-                    conversationId = session.conversationId,
-                    conversationTitle = session.conversationTitle,
-                    conversationType = session.conversationType,
-                    roomName = session.roomName,
-                    displayName = currentDisplayName(),
+                    conversationId = conversation.id,
+                    conversationTitle = safeTitle,
+                    conversationType = convType,
+                    roomName = roomName,
+                    displayName = safeName,
                     startWithVideo = withVideo,
                     hasMicPermission = hasMic,
                     hasCameraPermission = hasCamera
                 )
-            }.onFailure { e ->
-                _statusBanner.value = e.localizedMessage ?: "Gagal memulai panggilan"
+            } else {
+                repository.startOrJoinCallSession(
+                    conversation = conversation,
+                    withVideo = withVideo,
+                    displayName = safeName
+                ).onSuccess { session ->
+                    callController.joinRoom(
+                        conversationId = session.conversationId,
+                        conversationTitle = session.conversationTitle,
+                        conversationType = session.conversationType,
+                        roomName = session.roomName,
+                        displayName = safeName,
+                        startWithVideo = withVideo,
+                        hasMicPermission = hasMic,
+                        hasCameraPermission = hasCamera
+                    )
+                }.onFailure { e ->
+                    _statusBanner.value = e.localizedMessage ?: "Gagal memulai panggilan"
+                }
             }
         }
     }
@@ -1209,7 +1531,11 @@ class ExynosViewModel(
         NotificationHelper.cancelIncomingCallNotification(appContext, conversationId)
         _locallyIgnoredCallIds.value = _locallyIgnoredCallIds.value + conversationId
         viewModelScope.launch {
-            repository.declineCallSession(conversationId)
+            if (RuntimeEndpointConfig.isCloudflareConfigured()) {
+                cloudflareClient.sendCallDecline(conversationId)
+            } else {
+                repository.declineCallSession(conversationId)
+            }
         }
     }
 
@@ -1219,7 +1545,11 @@ class ExynosViewModel(
         if (convId.isNotBlank()) {
             NotificationHelper.cancelIncomingCallNotification(appContext, convId)
             viewModelScope.launch {
-                repository.leaveCallSession(convId)
+                if (RuntimeEndpointConfig.isCloudflareConfigured()) {
+                    cloudflareClient.sendCallLeave(convId)
+                } else {
+                    repository.leaveCallSession(convId)
+                }
             }
         }
     }
@@ -1262,6 +1592,63 @@ class ExynosViewModel(
         callController.toggleSpeaker()
     }
 
+    fun saveAdminEndpointConfig(
+        cloudflareUrl: String,
+        livekitUrl: String,
+        livekitApiKey: String,
+        livekitApiSecret: String
+    ) {
+        viewModelScope.launch {
+            preferences.saveAdminConfig(
+                cloudflareRelayUrl = cloudflareUrl,
+                livekitUrl = livekitUrl,
+                livekitApiKey = livekitApiKey,
+                livekitApiSecret = livekitApiSecret
+            )
+            val updatedSettings = preferences.settingsFlow.first()
+            RuntimeEndpointConfig.applySettings(updatedSettings)
+            _effectiveEndpointConfig.value = RuntimeEndpointConfig.snapshot()
+            _adminHealthTestStatus.value = null
+            _statusBanner.value = if (RuntimeEndpointConfig.isCloudflareConfigured()) {
+                "Panel Admin disimpan • Relay Cloudflare aktif (Firestore diam)"
+            } else {
+                "Panel Admin disimpan • Menggunakan mode Relay Firestore"
+            }
+        }
+    }
+
+    fun resetAdminEndpointConfig() {
+        viewModelScope.launch {
+            preferences.clearAdminConfig()
+            val updatedSettings = preferences.settingsFlow.first()
+            RuntimeEndpointConfig.applySettings(updatedSettings)
+            _effectiveEndpointConfig.value = RuntimeEndpointConfig.snapshot()
+            _adminHealthTestStatus.value = null
+            _statusBanner.value = "Konfigurasi Admin direset ke nilai .env / BuildConfig"
+        }
+    }
+
+    fun testCloudflareHealth(rawUrl: String) {
+        if (_isTestingAdminEndpoint.value) return
+        viewModelScope.launch {
+            _isTestingAdminEndpoint.value = true
+            _adminHealthTestStatus.value = "Menguji endpoint Cloudflare..."
+            cloudflareClient.checkHealth(rawUrl)
+                .onSuccess { msg -> _adminHealthTestStatus.value = "OK: $msg" }
+                .onFailure { err -> _adminHealthTestStatus.value = "Gagal: ${err.localizedMessage ?: "Tidak terjangkau"}" }
+            _isTestingAdminEndpoint.value = false
+        }
+    }
+
+    fun clearAdminTestStatus() {
+        _adminHealthTestStatus.value = null
+    }
+
+    private fun currentConversationMemberCount(conversationId: String): Int {
+        val list = (conversationsState.value as? UiState.Success)?.data.orEmpty()
+        return list.firstOrNull { it.id == conversationId }?.memberUids?.size?.coerceAtLeast(2) ?: 2
+    }
+
     private fun currentDisplayName(): String {
         return userProfile.value?.displayName?.takeIf { it.isNotBlank() }
             ?: Firebase.auth.currentUser?.displayName?.takeIf { it.isNotBlank() }
@@ -1271,6 +1658,7 @@ class ExynosViewModel(
     override fun onCleared() {
         val activeConv = callUiState.value.conversationId
         callController.release()
+        cloudflareClient.release()
         if (activeConv.isNotBlank()) {
             NotificationHelper.cancelIncomingCallNotification(appContext, activeConv)
         }

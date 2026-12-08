@@ -26,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.Notes
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.CheckCircle
@@ -68,9 +69,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.config.EffectiveEndpointConfig
 import com.example.data.model.UserProfile
 import com.example.data.model.maskEmailAddress
 import com.example.data.preferences.DataSaverSettings
+import com.example.ui.components.FounderChip
+import com.example.ui.components.VerifiedBadge
 import com.example.util.formatBytes
 
 @Composable
@@ -80,10 +84,13 @@ fun ProfileScreen(
     fallbackEmail: String?,
     fallbackName: String?,
     settings: DataSaverSettings,
+    effectiveConfig: EffectiveEndpointConfig = EffectiveEndpointConfig(),
     conversationCount: Int,
     isSavingProfile: Boolean,
+    isFounder: Boolean = userProfile?.isFounder == true,
     onToggleShowEmail: (Boolean) -> Unit,
     onSaveProfile: (displayName: String, username: String?, bio: String?, showEmail: Boolean, onSuccess: () -> Unit) -> Unit,
+    onOpenAdminPanel: () -> Unit = {},
     onSignOut: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -187,14 +194,23 @@ fun ProfileScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        Text(
-                            text = displayName,
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = displayName,
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (isFounder) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                VerifiedBadge(size = 22.dp)
+                            }
+                        }
 
                         Spacer(modifier = Modifier.height(6.dp))
 
@@ -213,34 +229,46 @@ fun ProfileScreen(
                                     }
                                 }
                             ) {
-                                Text(
-                                    text = if (username != null) "@$username" else "Atur @username",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                                )
-                            }
-
-                            Surface(
-                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f),
-                                shape = RoundedCornerShape(50)
-                            ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.CheckCircle,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.secondary,
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
                                     Text(
-                                        text = "Online",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        text = if (username != null) "@$username" else if (isFounder) "@gwceonih" else "Atur @username",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.primary
                                     )
+                                    if (isFounder) {
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        VerifiedBadge(size = 14.dp)
+                                    }
+                                }
+                            }
+
+                            if (isFounder) {
+                                FounderChip(label = "Founder & CEO")
+                            } else {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f),
+                                    shape = RoundedCornerShape(50)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.CheckCircle,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Online",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -312,6 +340,24 @@ fun ProfileScreen(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                     )
+
+                    // Founder & CEO Verified Badge Row (if founder)
+                    if (isFounder) {
+                        ProfileInfoRow(
+                            icon = Icons.Filled.CheckCircle,
+                            primaryText = "Founder & CEO (Centang Biru)",
+                            secondaryText = "Akun resmi pengembang utama • Terverifikasi permanen",
+                            trailingContent = {
+                                VerifiedBadge(size = 20.dp)
+                            },
+                            onClick = {}
+                        )
+
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                        )
+                    }
 
                     // Username Row
                     ProfileInfoRow(
@@ -479,6 +525,54 @@ fun ProfileScreen(
                         onCheckedChange = { hideEmail -> onToggleShowEmail(!hideEmail) },
                         modifier = Modifier.testTag("hide_gmail_switch")
                     )
+                }
+            }
+
+            // Quick entry to Admin Endpoint & LiveKit Config (Only for Founder: gwceonih@gmail.com)
+            if (isFounder) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                    ),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable(onClick = onOpenAdminPanel)
+                        .testTag("open_admin_panel_profile")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AdminPanelSettings,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Panel Admin Relay & LiveKit",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (effectiveConfig.isCloudflareConfigured) {
+                                    "Relay Cloudflare aktif • Ketuk untuk edit LiveKit / Endpoint"
+                                } else {
+                                    "Atur URL Worker Cloudflare, LiveKit URL, API Key & Secret"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(onClick = onOpenAdminPanel) {
+                            Text("Buka")
+                        }
+                    }
                 }
             }
 

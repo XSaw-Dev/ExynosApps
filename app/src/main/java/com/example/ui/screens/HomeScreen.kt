@@ -102,10 +102,13 @@ import com.example.PendingCallAction
 import com.example.R
 import com.example.bluetooth.BluetoothConnectionState
 import com.example.data.model.Conversation
+import com.example.data.model.FounderRegistry
 import com.example.data.model.TransportMode
 import com.example.data.model.UiState
+import com.example.data.model.isFounderEmail
 import com.example.data.repository.ChatRepository
 import com.example.ui.auth.signOut
+import com.example.ui.components.VerifiedBadge
 import com.example.ui.viewmodel.ExynosViewModel
 import com.example.util.formatBytes
 import com.google.firebase.Firebase
@@ -138,6 +141,9 @@ fun ExynosHomeScreen(
     val activeConversationId by viewModel.activeConversationId.collectAsStateWithLifecycle()
     val activeMessagesState by viewModel.activeMessagesState.collectAsStateWithLifecycle()
     val userProfile by viewModel.userProfile.collectAsStateWithLifecycle()
+    val isFounder = remember(userProfile?.email) {
+        userProfile?.isFounder == true || isFounderEmail(Firebase.auth.currentUser?.email)
+    }
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val pendingCompressedImage by viewModel.pendingCompressedImage.collectAsStateWithLifecycle()
@@ -146,6 +152,10 @@ fun ExynosHomeScreen(
     val serverLoadMetrics by viewModel.serverLoadMetrics.collectAsStateWithLifecycle()
     val relayClearedLocalCount by viewModel.relayClearedLocalCount.collectAsStateWithLifecycle()
     val isSavingProfile by viewModel.isSavingProfile.collectAsStateWithLifecycle()
+    val effectiveEndpointConfig by viewModel.effectiveEndpointConfig.collectAsStateWithLifecycle()
+    val cloudflareConnectedRooms by viewModel.cloudflareConnectedRooms.collectAsStateWithLifecycle()
+    val adminHealthTestStatus by viewModel.adminHealthTestStatus.collectAsStateWithLifecycle()
+    val isTestingAdminEndpoint by viewModel.isTestingAdminEndpoint.collectAsStateWithLifecycle()
 
     val transportMode by viewModel.transportMode.collectAsStateWithLifecycle()
     val replyingTo by viewModel.replyingTo.collectAsStateWithLifecycle()
@@ -173,6 +183,7 @@ fun ExynosHomeScreen(
     var showCreateGroupDialog by remember { mutableStateOf(false) }
     var showJoinGroupDialog by remember { mutableStateOf(false) }
     var showBluetoothSheet by remember { mutableStateOf(false) }
+    var showAdminConfigSheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(initialConversationId) {
         if (!initialConversationId.isNullOrBlank()) {
@@ -383,18 +394,26 @@ fun ExynosHomeScreen(
                                     }
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Column {
-                                        Text(
-                                            text = when (selectedTab) {
-                                                0 -> stringResource(R.string.app_name)
-                                                1 -> stringResource(R.string.tab_data_saver)
-                                                else -> stringResource(R.string.tab_profile)
-                                            },
-                                            style = MaterialTheme.typography.titleLarge
-                                        )
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = when (selectedTab) {
+                                                    0 -> stringResource(R.string.app_name)
+                                                    1 -> stringResource(R.string.tab_data_saver)
+                                                    else -> stringResource(R.string.tab_profile)
+                                                },
+                                                style = MaterialTheme.typography.titleLarge
+                                            )
+                                            if (isFounder) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                VerifiedBadge(size = 18.dp)
+                                            }
+                                        }
                                         Text(
                                             text = when {
+                                                selectedTab == 2 && isFounder -> "Founder & CEO (@gwceonih) • Centang Biru Aktif"
                                                 selectedTab == 2 -> userProfile?.atUsername ?: "Profil Telegram • Tanpa Foto"
                                                 transportMode == TransportMode.BLUETOOTH_P2P -> "Mode Bluetooth P2P Aktif"
+                                                effectiveEndpointConfig.isCloudflareConfigured -> "Cloudflare Relay • $cloudflareConnectedRooms Room"
                                                 else -> "Relay Penengah • Tanpa Batas"
                                             },
                                             style = MaterialTheme.typography.labelSmall,
@@ -560,6 +579,7 @@ fun ExynosHomeScreen(
                             1 -> {
                                 DataSaverSettingsScreen(
                                     userProfile = userProfile,
+                                    isFounder = isFounder,
                                     fallbackHandle = "exy_${viewModel.currentUserId.filter { it.isLetterOrDigit() }.lowercase().take(8)}",
                                     settings = settings,
                                     serverLoadMetrics = serverLoadMetrics.copy(
@@ -568,6 +588,12 @@ fun ExynosHomeScreen(
                                             relayClearedLocalCount.toLong()
                                         )
                                     ),
+                                    effectiveConfig = effectiveEndpointConfig,
+                                    connectedRoomsCount = cloudflareConnectedRooms,
+                                    onOpenAdminPanel = {
+                                        viewModel.clearAdminTestStatus()
+                                        showAdminConfigSheet = true
+                                    },
                                     onPresetSelected = viewModel::setCompressionPreset,
                                     onTapToLoadChanged = viewModel::setTapToLoadImages,
                                     onLowServerLoadChanged = viewModel::setLowServerLoadMode,
@@ -583,10 +609,12 @@ fun ExynosHomeScreen(
                                 val firebaseUser = remember { Firebase.auth.currentUser }
                                 ProfileScreen(
                                     userProfile = userProfile,
+                                    isFounder = isFounder,
                                     fallbackHandle = "exy_${viewModel.currentUserId.filter { it.isLetterOrDigit() }.lowercase().take(8)}",
                                     fallbackEmail = firebaseUser?.email,
                                     fallbackName = firebaseUser?.displayName,
                                     settings = settings,
+                                    effectiveConfig = effectiveEndpointConfig,
                                     conversationCount = conversationsList.size,
                                     isSavingProfile = isSavingProfile,
                                     onToggleShowEmail = viewModel::setShowEmail,
@@ -598,6 +626,10 @@ fun ExynosHomeScreen(
                                             showEmail = showEmail,
                                             onSuccess = onDone
                                         )
+                                    },
+                                    onOpenAdminPanel = {
+                                        viewModel.clearAdminTestStatus()
+                                        showAdminConfigSheet = true
                                     },
                                     onSignOut = {
                                         viewModel.selectConversation(null)
@@ -829,6 +861,25 @@ fun ExynosHomeScreen(
                 viewModel.joinGroupByInviteCode(code) { groupId ->
                     viewModel.selectConversation(groupId)
                 }
+            }
+        )
+    }
+
+    if (showAdminConfigSheet) {
+        AdminConfigSheet(
+            settings = settings,
+            effectiveConfig = effectiveEndpointConfig,
+            connectedRoomsCount = cloudflareConnectedRooms,
+            healthTestStatus = adminHealthTestStatus,
+            isTestingEndpoint = isTestingAdminEndpoint,
+            isFounder = isFounder,
+            userEmail = userProfile?.email ?: Firebase.auth.currentUser?.email,
+            onTestCloudflareHealth = viewModel::testCloudflareHealth,
+            onSaveConfig = viewModel::saveAdminEndpointConfig,
+            onResetToEnv = viewModel::resetAdminEndpointConfig,
+            onDismiss = {
+                viewModel.clearAdminTestStatus()
+                showAdminConfigSheet = false
             }
         )
     }
@@ -1076,6 +1127,16 @@ private fun ConversationCard(
 ) {
     val isGroup = conversation.type == "GROUP"
     val isBluetooth = conversation.type == "BLUETOOTH"
+    val isPartnerVerified = remember(conversation, currentUserId) {
+        val partnerUid = conversation.memberUids.firstOrNull { it != currentUserId }
+        val partnerName = conversation.memberNames[partnerUid] ?: conversation.title
+        FounderRegistry.isVerified(
+            uid = partnerUid,
+            handle = partnerName,
+            name = partnerName
+        ) || (partnerUid != null && partnerUid == FounderRegistry.founderUid) ||
+        conversation.memberNames.values.any { it.contains("gwceonih", ignoreCase = true) }
+    }
     val containerColor = if (isSelected) {
         MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
     } else {
@@ -1147,6 +1208,10 @@ private fun ConversationCard(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
+                        if (isPartnerVerified) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            VerifiedBadge(size = 15.dp)
+                        }
                         if (isBluetooth) {
                             Spacer(modifier = Modifier.width(6.dp))
                             Surface(

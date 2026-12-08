@@ -1,0 +1,12 @@
+name = "exynosgram-relay"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[[durable_objects.bindings]]
+name = "CHAT_ROOM"
+class_name = "ChatRoomDurableObject"
+
+# Wajib pakai new_sqlite_classes agar Durable Objects bisa jalan di Cloudflare Workers GRATIS (Free Tier)
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChatRoomDurableObject"]

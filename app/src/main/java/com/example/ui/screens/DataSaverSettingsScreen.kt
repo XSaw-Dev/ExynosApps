@@ -25,7 +25,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DataSaverOn
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -56,12 +59,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.config.EffectiveEndpointConfig
 import com.example.data.model.CompressionPreset
 import com.example.data.model.UserProfile
 import com.example.data.model.maskEmailAddress
 import com.example.data.preferences.DataSaverSettings
 import com.example.data.repository.ServerLoadMetrics
 import com.example.notifications.NotificationHelper
+import com.example.ui.components.FounderChip
+import com.example.ui.components.VerifiedBadge
 import com.example.util.formatBytes
 
 @Composable
@@ -70,6 +76,10 @@ fun DataSaverSettingsScreen(
     fallbackHandle: String,
     settings: DataSaverSettings,
     serverLoadMetrics: ServerLoadMetrics = ServerLoadMetrics(),
+    effectiveConfig: EffectiveEndpointConfig = EffectiveEndpointConfig(),
+    connectedRoomsCount: Int = 0,
+    isFounder: Boolean = userProfile?.isFounder == true,
+    onOpenAdminPanel: () -> Unit = {},
     onPresetSelected: (CompressionPreset) -> Unit,
     onTapToLoadChanged: (Boolean) -> Unit,
     onLowServerLoadChanged: (Boolean) -> Unit = {},
@@ -115,11 +125,20 @@ fun DataSaverSettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = displayName,
-                        style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = displayName,
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (isFounder) {
+                            VerifiedBadge(size = 20.dp)
+                            FounderChip()
+                        }
+                    }
                     if (!userProfile?.atUsername.isNullOrBlank()) {
                         Text(
                             text = userProfile?.atUsername.orEmpty(),
@@ -480,6 +499,67 @@ fun DataSaverSettingsScreen(
                             ServerMetricStat(label = "Tulis", value = serverLoadMetrics.firestoreWrites.toString())
                             ServerMetricStat(label = "Skip", value = serverLoadMetrics.skippedSyncOps.toString())
                             ServerMetricStat(label = "Dihapus", value = serverLoadMetrics.relayClearedCount.toString())
+                        }
+                    }
+                }
+            }
+
+            // Admin Panel for Cloudflare Relay & LiveKit Card (Khusus Founder: gwceonih@gmail.com)
+            if (isFounder) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.48f)
+                    ),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = if (effectiveConfig.isCloudflareConfigured) {
+                                    Icons.Filled.Cloud
+                                } else {
+                                    Icons.Filled.CloudQueue
+                                },
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Panel Admin Relay & LiveKit (Founder)",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = if (effectiveConfig.isCloudflareConfigured) {
+                                        "Cloudflare Relay Aktif ($connectedRoomsCount WS) • LiveKit ${if (effectiveConfig.isLiveKitConfigured) "Siap" else "Belum diset"}"
+                                    } else {
+                                        "Relay pakai Firestore • Ketuk untuk atur URL Cloudflare & LiveKit"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onOpenAdminPanel,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("open_admin_panel_data_saver")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AdminPanelSettings,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Buka Panel Admin Endpoint")
                         }
                     }
                 }

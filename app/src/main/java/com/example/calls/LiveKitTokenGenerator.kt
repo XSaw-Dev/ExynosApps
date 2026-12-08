@@ -1,35 +1,29 @@
 package com.example.calls
 
-import com.example.BuildConfig
+import com.example.config.RuntimeEndpointConfig
 import java.nio.charset.StandardCharsets
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 object LiveKitConfig {
-    private const val PLACEHOLDER_SUFFIX = "_DEFAULT_VALUE"
-
     val url: String
-        get() = BuildConfig.LIVEKIT_URL.trim()
+        get() = RuntimeEndpointConfig.effectiveLiveKitUrl()
 
     val apiKey: String
-        get() = BuildConfig.LIVEKIT_API_KEY.trim()
+        get() = RuntimeEndpointConfig.effectiveLiveKitApiKey()
 
     val apiSecret: String
-        get() = BuildConfig.LIVEKIT_API_SECRET.trim()
+        get() = RuntimeEndpointConfig.effectiveLiveKitApiSecret()
 
     fun isConfigured(
         livekitUrl: String = url,
         key: String = apiKey,
         secret: String = apiSecret
-    ): Boolean {
-        return livekitUrl.isNotBlank() &&
-            !livekitUrl.endsWith(PLACEHOLDER_SUFFIX) &&
-            (livekitUrl.startsWith("wss://") || livekitUrl.startsWith("ws://")) &&
-            key.isNotBlank() &&
-            !key.endsWith(PLACEHOLDER_SUFFIX) &&
-            secret.isNotBlank() &&
-            !secret.endsWith(PLACEHOLDER_SUFFIX)
-    }
+    ): Boolean = RuntimeEndpointConfig.isValidLiveKitCredentials(
+        livekitUrl = livekitUrl,
+        apiKey = key,
+        apiSecret = secret
+    )
 }
 
 object LiveKitTokenGenerator {

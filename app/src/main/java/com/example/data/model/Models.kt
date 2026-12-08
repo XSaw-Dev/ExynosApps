@@ -6,6 +6,38 @@ import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
 
+const val FOUNDER_EMAIL = "gwceonih@gmail.com"
+
+fun isFounderEmail(email: String?): Boolean {
+    val clean = email?.trim() ?: return false
+    return clean.equals(FOUNDER_EMAIL, ignoreCase = true)
+}
+
+object FounderRegistry {
+    const val FOUNDER_EMAIL = "gwceonih@gmail.com"
+    const val FOUNDER_HANDLE = "gwceonih"
+
+    @Volatile
+    var founderUid: String? = null
+
+    fun isFounder(email: String?): Boolean = isFounderEmail(email)
+
+    fun isVerified(
+        uid: String? = null,
+        email: String? = null,
+        handle: String? = null,
+        name: String? = null
+    ): Boolean {
+        if (isFounder(email)) return true
+        if (!uid.isNullOrBlank() && uid == founderUid) return true
+        val cleanHandle = handle?.trim()?.removePrefix("@")?.lowercase()
+        if (cleanHandle == FOUNDER_HANDLE || cleanHandle == "exy_gwceonih") return true
+        val cleanName = name?.trim()?.lowercase().orEmpty()
+        if (cleanName.contains("gwceonih", ignoreCase = true)) return true
+        return false
+    }
+}
+
 @Keep
 @IgnoreExtraProperties
 data class UserProfile(
@@ -24,6 +56,12 @@ data class UserProfile(
 ) {
     val atUsername: String?
         get() = username?.takeIf { it.isNotBlank() }?.let { "@$it" }
+
+    val isFounder: Boolean
+        get() = FounderRegistry.isFounder(email)
+
+    val isVerified: Boolean
+        get() = isFounder
 }
 
 fun maskEmailAddress(email: String?): String {

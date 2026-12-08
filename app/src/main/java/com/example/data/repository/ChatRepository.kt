@@ -8,9 +8,11 @@ import com.example.data.local.LocalMessageEntity
 import com.example.data.model.ActiveCallSession
 import com.example.data.model.ChatMessage
 import com.example.data.model.Conversation
+import com.example.data.model.FounderRegistry
 import com.example.data.model.RelayPurgeDirective
 import com.example.data.model.UserHandle
 import com.example.data.model.UserProfile
+import com.example.data.model.isFounderEmail
 import com.example.data.remote.FirestoreProvider
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
@@ -245,6 +247,128 @@ class ChatRepository(
         return convId
     }
 
+    suspend fun saveLocalRelayOutgoingMessage(
+        userId: String,
+        message: ChatMessage,
+        previewText: String
+    ) {
+        val dao = localDao ?: return
+        dao.upsertMessage(
+            LocalMessageEntity.fromChatMessage(
+                ownerUid = userId,
+                msg = message,
+                transport = "RELAY",
+                serverCleared = false
+            )
+        )
+        val existingConv = dao.getConversation(userId, message.conversationId) ?: return
+        val msgTime = message.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+        dao.upsertConversation(
+            existingConv.copy(
+                lastMessageText = previewText.take(160),
+                lastMessageSenderId = message.senderId,
+                lastMessageType = message.type,
+                lastMessageAtMillis = msgTime,
+                updatedAtMillis = msgTime
+            )
+        )
+    }
+
+    suspend fun saveCloudflareIncomingMessage(
+        userId: String,
+        message: ChatMessage,
+        isActiveChat: Boolean
+    ) {
+        val dao = localDao ?: return
+        val existing = dao.getMessage(userId, message.id)
+        val existingConv = dao.getConversation(userId, message.conversationId)
+        val unread = when {
+            message.senderId == userId || isActiveChat -> 0
+            existing != null -> existingConv?.unreadCount ?: 0
+            else -> (existingConv?.unreadCount ?: 0) + 1
+        }
+        val fixedMsg = message.copy(
+            transport = "RELAY",
+            downloadedBy = (message.downloadedBy + userId).distinct(),
+            reactions = existing?.toChatMessage()?.reactions ?: message.reactions
+        )
+        dao.upsertMessage(
+            LocalMessageEntity.fromChatMessage(
+                ownerUid = userId,
+                msg = fixedMsg,
+                transport = "RELAY",
+                serverCleared = existing?.serverCleared ?: false,
+                pinnedLocally = existing?.pinnedLocally ?: false
+            )
+        )
+        val msgTime = message.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+        val preview = when (message.type) {
+            "IMAGE" -> if (message.text.isNotBlank()) "📷 ${message.text}" else "📷 Foto"
+            else -> message.text
+        }.take(160)
+        if (existingConv != null && msgTime >= existingConv.lastMessageAtMillis) {
+            dao.upsertConversation(
+                existingConv.copy(
+                    lastMessageText = preview,
+                    lastMessageSenderId = message.senderId,
+                    lastMessageType = message.type,
+                    unreadCount = unread,
+                    lastMessageAtMillis = msgTime,
+                    updatedAtMillis = msgTime
+                )
+            )
+        }
+    }
+
+    suspend fun markLocalMessageServerCleared(userId: String, messageId: String) {
+        val dao = localDao ?: return
+        val existing = dao.getMessage(userId, messageId) ?: return
+        if (!existing.serverCleared) {
+            dao.markServerCleared(userId, messageId)
+            recordRelayCleared()
+        }
+    }
+
+    suspend fun applyCloudflarePurgeDirective(userId: String, directive: RelayPurgeDirective) {
+        val dao = localDao ?: return
+        val convId = directive.conversationId
+        if (convId.isBlank()) return
+        when (directive.action) {
+            "DELETE_MSG" -> {
+                val targetMsg = directive.targetMessageId
+                if (!targetMsg.isNullOrBlank()) {
+                    dao.deleteMessage(userId, targetMsg)
+                    ImageMemoryCache.clear()
+                    recordRelayCleared()
+                }
+            }
+            "CLEAR_ALL" -> {
+                val cutoffMs = (directive.createdAt?.toDate()?.time ?: System.currentTimeMillis()) + 1_000L
+                dao.deleteMessagesUpTo(userId, convId, cutoffMs)
+                ImageMemoryCache.clear()
+                recordRelayCleared()
+            }
+            "DELETE_BY_SENDER" -> {
+                val targetSender = directive.targetSenderId?.takeIf { it.isNotBlank() } ?: directive.actorId
+                if (targetSender.isNotBlank()) {
+                    dao.deleteMessagesBySender(userId, convId, targetSender)
+                    ImageMemoryCache.clear()
+                    recordRelayCleared()
+                }
+            }
+        }
+    }
+
+    suspend fun deleteLocalMessageAndCache(userId: String, messageId: String) {
+        localDao?.deleteMessage(userId, messageId)
+        ImageMemoryCache.clear()
+    }
+
+    suspend fun wipeLocalMessagesBySender(userId: String, conversationId: String, targetSenderId: String) {
+        localDao?.deleteMessagesBySender(userId, conversationId, targetSenderId)
+        ImageMemoryCache.clear()
+    }
+
     suspend fun ensureUserSignedInProfile(
         user: FirebaseUser,
         fcmToken: String?,
@@ -254,11 +378,15 @@ class ChatRepository(
         val uid = user.uid
         val path = "users/$uid"
         return try {
-            val handle = generateHandleForUid(uid)
-            val displayName = (user.displayName?.takeIf { it.isNotBlank() }
-                ?: user.email?.substringBefore("@")
-                ?: "Pengguna Exynos").take(60)
             val cleanEmail = user.email?.take(120)
+            val isFounder = isFounderEmail(cleanEmail)
+            if (isFounder) {
+                FounderRegistry.founderUid = uid
+            }
+            val handle = if (isFounder) "gwceonih" else generateHandleForUid(uid)
+            val displayName = (user.displayName?.takeIf { it.isNotBlank() }
+                ?: if (isFounder) "Founder & CEO (gwceonih)" else user.email?.substringBefore("@")
+                ?: "Pengguna Exynos").take(60)
             val cleanToken = fcmToken?.takeIf { it.isNotBlank() }?.take(512)
 
             val syncKey = "$uid|$displayName|${cleanToken.orEmpty()}"
@@ -269,6 +397,7 @@ class ChatRepository(
                         id = uid,
                         userId = uid,
                         handle = handle,
+                        username = if (isFounder) "gwceonih" else null,
                         displayName = displayName,
                         email = cleanEmail,
                         showEmail = false,
@@ -287,6 +416,7 @@ class ChatRepository(
                 val payload = mapOf(
                     "userId" to uid,
                     "handle" to handle,
+                    "username" to if (isFounder) "gwceonih" else null,
                     "displayName" to resolvedDisplayName,
                     "email" to cleanEmail,
                     "showEmail" to false,

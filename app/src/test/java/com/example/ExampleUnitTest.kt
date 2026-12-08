@@ -204,4 +204,86 @@ class ExampleUnitTest {
         assertTrue(call.isVideoCall)
         assertEquals(2, call.participantUids.size)
     }
+
+    @Test
+    fun cloudflareAndAdminEndpointConfigWorksProperly() {
+        assertFalse(com.example.config.RuntimeEndpointConfig.isValidCloudflareUrl(""))
+        assertFalse(com.example.config.RuntimeEndpointConfig.isValidCloudflareUrl("CLOUDFLARE_RELAY_URL_DEFAULT_VALUE"))
+        assertFalse(com.example.config.RuntimeEndpointConfig.isValidCloudflareUrl("ftp://invalid.example"))
+        assertTrue(com.example.config.RuntimeEndpointConfig.isValidCloudflareUrl("https://exynosgram-relay.demo.workers.dev"))
+        assertTrue(com.example.config.RuntimeEndpointConfig.isValidCloudflareUrl("wss://exynosgram-relay.demo.workers.dev"))
+
+        assertEquals(
+            "https://exynosgram-relay.demo.workers.dev",
+            com.example.config.RuntimeEndpointConfig.toHttpBaseUrl("wss://exynosgram-relay.demo.workers.dev/")
+        )
+        val wsUrl = com.example.config.RuntimeEndpointConfig.toWebSocketRoomUrl(
+            rawUrl = "https://exynosgram-relay.demo.workers.dev/",
+            conversationId = "dm_1_2",
+            uid = "u123",
+            displayName = "Kevin Dev"
+        )
+        assertEquals(
+            "wss://exynosgram-relay.demo.workers.dev/ws/room/dm_1_2?uid=u123&name=Kevin+Dev",
+            wsUrl
+        )
+
+        com.example.config.RuntimeEndpointConfig.applySettings(
+            DataSaverSettings(
+                adminCloudflareRelayUrl = "https://relay.custom.workers.dev",
+                adminLivekitUrl = "wss://custom.livekit.cloud",
+                adminLivekitApiKey = "API_CUSTOM",
+                adminLivekitApiSecret = "SECRET_CUSTOM"
+            )
+        )
+        val snap = com.example.config.RuntimeEndpointConfig.snapshot()
+        assertTrue(snap.hasAdminOverrides)
+        assertTrue(snap.isCloudflareConfigured)
+        assertTrue(snap.isLiveKitConfigured)
+        assertEquals("https://relay.custom.workers.dev", snap.cloudflareRelayUrl)
+
+        com.example.config.RuntimeEndpointConfig.applySettings(DataSaverSettings())
+        val cleared = com.example.config.RuntimeEndpointConfig.snapshot()
+        assertFalse(cleared.hasAdminOverrides)
+    }
+
+    @Test
+    fun founderVerificationAndCentangBiruAreStrictlyEnforced() {
+        val founderEmail = "gwceonih@gmail.com"
+        assertTrue(com.example.data.model.isFounderEmail(founderEmail))
+        assertTrue(com.example.data.model.isFounderEmail(" GWCEONIH@GMAIL.COM "))
+        assertFalse(com.example.data.model.isFounderEmail("kevinalvarro18@gmail.com"))
+        assertFalse(com.example.data.model.isFounderEmail(null))
+        assertFalse(com.example.data.model.isFounderEmail(""))
+
+        assertTrue(com.example.data.model.FounderRegistry.isFounder(founderEmail))
+        assertFalse(com.example.data.model.FounderRegistry.isFounder("other@gmail.com"))
+
+        assertTrue(com.example.data.model.FounderRegistry.isVerified(email = founderEmail))
+        assertTrue(com.example.data.model.FounderRegistry.isVerified(handle = "gwceonih"))
+        assertTrue(com.example.data.model.FounderRegistry.isVerified(handle = "@gwceonih"))
+        assertTrue(com.example.data.model.FounderRegistry.isVerified(handle = "exy_gwceonih"))
+        assertTrue(com.example.data.model.FounderRegistry.isVerified(name = "Founder & CEO (gwceonih)"))
+        assertFalse(com.example.data.model.FounderRegistry.isVerified(handle = "john_doe", name = "John"))
+
+        val founderProfile = UserProfile(
+            userId = "uid_founder_123",
+            handle = "gwceonih",
+            username = "gwceonih",
+            displayName = "Founder & CEO",
+            email = founderEmail
+        )
+        assertTrue(founderProfile.isFounder)
+        assertTrue(founderProfile.isVerified)
+
+        val regularProfile = UserProfile(
+            userId = "uid_reg_456",
+            handle = "exy_reg456",
+            username = "reguser",
+            displayName = "Pengguna Biasa",
+            email = "user@example.com"
+        )
+        assertFalse(regularProfile.isFounder)
+        assertFalse(regularProfile.isVerified)
+    }
 }
