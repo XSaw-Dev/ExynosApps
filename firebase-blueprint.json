@@ -55,6 +55,10 @@
         "creatorId": { "type": "string", "description": "UID of the creator." },
         "memberUids": { "type": "array", "description": "Bounded list of member UIDs (max 50)." },
         "memberNames": { "type": "object", "description": "Map of UID to display name for zero-extra-read rendering." },
+        "adminUids": { "type": "array", "description": "List of promoted group co-admin UIDs." },
+        "mutedUids": { "type": "array", "description": "List of muted group member UIDs." },
+        "bannedUids": { "type": "array", "description": "List of banned UIDs blocked from rejoining." },
+        "onlyAdminsCanPost": { "type": "boolean", "description": "Announcement lock allowing only owner/admins to send messages." },
         "inviteCode": { "type": "string", "description": "Optional invite code for GROUP conversations." },
         "lastJoinCode": { "type": "string", "description": "Invite code supplied when joining a GROUP." },
         "lastMessageText": { "type": "string", "description": "Preview of the latest message." },
@@ -89,6 +93,42 @@
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on send." }
       },
       "required": ["conversationId", "senderId", "senderName", "type", "text", "createdAt"]
+    },
+    "RelayPurge": {
+      "title": "RelayPurge",
+      "description": "Transient zero-trace wipe directive for offline-to-online sync of deleted messages, cleared chats, or departed member media.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "description": "Parent conversation ID." },
+        "action": { "type": "string", "enum": ["DELETE_MSG", "CLEAR_ALL", "DELETE_BY_SENDER"], "description": "Purge scope." },
+        "actorId": { "type": "string", "description": "UID that issued the purge." },
+        "targetMessageId": { "type": "string", "description": "Optional message ID for DELETE_MSG." },
+        "targetSenderId": { "type": "string", "description": "Optional sender UID for DELETE_BY_SENDER." },
+        "ackBy": { "type": "array", "description": "Member UIDs that have wiped locally." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of purge." }
+      },
+      "required": ["conversationId", "action", "actorId", "createdAt"]
+    },
+    "ActiveCall": {
+      "title": "ActiveCall",
+      "description": "Active LiveKit voice/video call or group meet signaling state for a conversation.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "description": "Parent conversation ID." },
+        "conversationTitle": { "type": "string", "description": "Conversation title for notification display." },
+        "conversationType": { "type": "string", "enum": ["DIRECT", "GROUP"], "description": "Call scope." },
+        "roomName": { "type": "string", "description": "Deterministic LiveKit room identifier." },
+        "initiatorId": { "type": "string", "description": "UID of the user who initiated the current call." },
+        "initiatorName": { "type": "string", "description": "Display name of initiator." },
+        "callType": { "type": "string", "enum": ["VOICE", "VIDEO"], "description": "Initial call mode." },
+        "status": { "type": "string", "enum": ["ACTIVE"], "description": "Active call marker." },
+        "participantUids": { "type": "array", "description": "UIDs currently connected to the LiveKit call." },
+        "participantNames": { "type": "object", "description": "Map of UID to display name for active participants." },
+        "declinedUids": { "type": "array", "description": "UIDs who declined/ignored the ringing notification." },
+        "startedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when the call started." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of latest participant update." }
+      },
+      "required": ["conversationId", "conversationTitle", "conversationType", "roomName", "initiatorId", "initiatorName", "callType", "status", "participantUids", "participantNames", "startedAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -111,6 +151,14 @@
     "/conversations/{conversationId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/Message" },
       "description": "Messages belonging to a conversation."
+    },
+    "/conversations/{conversationId}/purges/{purgeId}": {
+      "schema": { "$ref": "#/entities/RelayPurge" },
+      "description": "Transient wipe directives ensuring offline peers erase deleted messages/chats upon reconnect."
+    },
+    "/conversations/{conversationId}/active_call/{callDocId}": {
+      "schema": { "$ref": "#/entities/ActiveCall" },
+      "description": "Single active LiveKit call/meet signaling document (callDocId == 'current') per conversation."
     }
   }
 }

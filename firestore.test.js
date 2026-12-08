@@ -365,4 +365,224 @@ test("Messages enforce parent conversation membership, valid image bounds, and i
   await assertSucceeds(
     bobDb.collection("conversations").doc("dm_ab").collection("messages").doc("msg_1").delete()
   );
+
+  // Telegram-style bilateral purge directive: Bob clears all messages without needing Alice's consent
+  await assertSucceeds(
+    bobDb.collection("conversations").doc("dm_ab").collection("purges").doc("purge_1").set({
+      conversationId: "dm_ab",
+      action: "CLEAR_ALL",
+      actorId: BOB_UID,
+      ackBy: [BOB_UID],
+      createdAt: pastDate(100),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc("dm_ab").collection("purges").doc("purge_1").delete()
+  );
+
+  // Either DM member (Bob) can permanently delete the 1-on-1 DM conversation without Alice's consent
+  await assertSucceeds(bobDb.collection("conversations").doc("dm_ab").delete());
 });
+
+test("Group moderation enforces admin roles, mute, onlyAdminsCanPost lock, ban, and purge rules", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const now = pastDate(5000);
+
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc("grp_mod").set({
+      type: "GROUP",
+      title: "Moderated Group",
+      creatorId: ALICE_UID,
+      memberUids: [ALICE_UID, BOB_UID, CHARLIE_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob", [CHARLIE_UID]: "Charlie" },
+      adminUids: [],
+      mutedUids: [],
+      bannedUids: [],
+      onlyAdminsCanPost: false,
+      inviteCode: "MOD999",
+      lastMessageText: "Grup dibuat",
+      lastMessageSenderId: ALICE_UID,
+      lastMessageType: "SYSTEM",
+      lastMessageAt: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Bob cannot promote himself to admin
+  await assertFails(
+    bobDb.collection("conversations").doc("grp_mod").update({
+      adminUids: [BOB_UID],
+      updatedAt: pastDate(2000),
+    })
+  );
+
+  // Owner Alice promotes Bob to co-admin
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc("grp_mod").update({
+      adminUids: [BOB_UID],
+      updatedAt: pastDate(1800),
+    })
+  );
+
+  // Co-admin Bob can mute Charlie and enable onlyAdminsCanPost
+  await assertSucceeds(
+    bobDb.collection("conversations").doc("grp_mod").update({
+      mutedUids: [CHARLIE_UID],
+      onlyAdminsCanPost: true,
+      updatedAt: pastDate(1500),
+    })
+  );
+
+  // Co-admin Bob cannot kick or ban Owner Alice
+  await assertFails(
+    bobDb.collection("conversations").doc("grp_mod").update({
+      memberUids: [BOB_UID],
+      memberNames: { [BOB_UID]: "Bob" },
+      updatedAt: pastDate(1400),
+    })
+  );
+
+  // Muted/locked Charlie cannot send message; co-admin Bob can
+  await assertFails(
+    charlieDb.collection("conversations").doc("grp_mod").collection("messages").doc("m_charlie").set({
+      conversationId: "grp_mod",
+      senderId: CHARLIE_UID,
+      senderName: "Charlie",
+      type: "TEXT",
+      text: "Blocked message",
+      createdAt: pastDate(1200),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("conversations").doc("grp_mod").collection("messages").doc("m_bob").set({
+      conversationId: "grp_mod",
+      senderId: BOB_UID,
+      senderName: "Bob",
+      type: "TEXT",
+      text: "Pengumuman admin",
+      createdAt: pastDate(1100),
+    })
+  );
+
+  // Regular member Charlie cannot issue CLEAR_ALL in group; Admin Bob can
+  await assertFails(
+    charlieDb.collection("conversations").doc("grp_mod").collection("purges").doc("p_charlie").set({
+      conversationId: "grp_mod",
+      action: "CLEAR_ALL",
+      actorId: CHARLIE_UID,
+      createdAt: pastDate(900),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("conversations").doc("grp_mod").collection("purges").doc("p_bob").set({
+      conversationId: "grp_mod",
+      action: "CLEAR_ALL",
+      actorId: BOB_UID,
+      ackBy: [BOB_UID],
+      createdAt: pastDate(800),
+    })
+  );
+
+  // Owner Alice bans Charlie and removes him from memberUids
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc("grp_mod").update({
+      memberUids: [ALICE_UID, BOB_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob" },
+      bannedUids: [CHARLIE_UID],
+      updatedAt: pastDate(500),
+    })
+  );
+
+  // Banned Charlie cannot rejoin even with valid invite code
+  await assertFails(
+    charlieDb.collection("conversations").doc("grp_mod").update({
+      memberUids: [ALICE_UID, BOB_UID, CHARLIE_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob", [CHARLIE_UID]: "Charlie" },
+      lastJoinCode: "MOD999",
+      updatedAt: pastDate(300),
+    })
+  );
+});
+
+test("Active call signaling supports Group Meet join/decline/leave and blocks outsiders", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const now = pastDate(5000);
+
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc("grp_call").set({
+      type: "GROUP",
+      title: "Call Squad",
+      creatorId: ALICE_UID,
+      memberUids: [ALICE_UID, BOB_UID],
+      memberNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob" },
+      inviteCode: "CAL111",
+      lastMessageText: "Grup dibuat",
+      lastMessageSenderId: ALICE_UID,
+      lastMessageType: "SYSTEM",
+      lastMessageAt: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  const callRefAlice = aliceDb.collection("conversations").doc("grp_call").collection("active_call").doc("current");
+  const callRefBob = bobDb.collection("conversations").doc("grp_call").collection("active_call").doc("current");
+  const callRefCharlie = charlieDb.collection("conversations").doc("grp_call").collection("active_call").doc("current");
+
+  // Alice starts a group video meet
+  await assertSucceeds(
+    callRefAlice.set({
+      conversationId: "grp_call",
+      conversationTitle: "Call Squad",
+      conversationType: "GROUP",
+      roomName: "exynos_grp_call",
+      initiatorId: ALICE_UID,
+      initiatorName: "Alice",
+      callType: "VIDEO",
+      status: "ACTIVE",
+      participantUids: [ALICE_UID],
+      participantNames: { [ALICE_UID]: "Alice" },
+      declinedUids: [],
+      startedAt: pastDate(2000),
+      updatedAt: pastDate(2000),
+    })
+  );
+
+  // Outsider Charlie cannot read or join the active call
+  await assertFails(callRefCharlie.get());
+
+  // Bob declines / ignores first, then joins later without Alice ending the call
+  await assertSucceeds(
+    callRefBob.update({
+      declinedUids: [BOB_UID],
+      updatedAt: pastDate(1500),
+    })
+  );
+  await assertSucceeds(
+    callRefBob.update({
+      participantUids: [ALICE_UID, BOB_UID],
+      participantNames: { [ALICE_UID]: "Alice", [BOB_UID]: "Bob" },
+      declinedUids: [],
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Regular member Bob cannot delete an ongoing multi-participant group call, only leave it
+  await assertFails(callRefBob.delete());
+  await assertSucceeds(
+    callRefBob.update({
+      participantUids: [ALICE_UID],
+      participantNames: { [ALICE_UID]: "Alice" },
+      updatedAt: pastDate(500),
+    })
+  );
+
+  // Last participant Alice leaves and deletes the active call doc cleanly
+  await assertSucceeds(callRefAlice.delete());
+});
+

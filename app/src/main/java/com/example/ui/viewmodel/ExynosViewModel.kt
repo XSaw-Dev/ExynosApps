@@ -5,10 +5,17 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import com.example.bluetooth.BluetoothChatManager
 import com.example.bluetooth.BluetoothConnectionState
 import com.example.bluetooth.BluetoothPeer
 import com.example.bluetooth.BluetoothWirePacket
+import com.example.calls.CallConnectionStatus
+import com.example.calls.CallSessionUiState
+import com.example.calls.LiveKitCallController
+import com.example.data.model.ActiveCallSession
 import com.example.data.model.ChatMessage
 import com.example.data.model.CompressionPreset
 import com.example.data.model.Conversation
@@ -20,6 +27,7 @@ import com.example.data.preferences.DataSaverSettings
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.ServerLoadMetrics
 import com.example.notifications.NotificationHelper
+import io.livekit.android.room.Room
 import com.example.util.CompressedImageResult
 import com.example.util.ImageCompressor
 import com.google.firebase.Firebase
@@ -164,15 +172,49 @@ class ExynosViewModel(
                 initialValue = UiState.Loading
             )
 
+    val callController = LiveKitCallController(appContext, currentUserId)
+    val callUiState: StateFlow<CallSessionUiState> = callController.uiState
+    val liveKitRoom: StateFlow<Room?> = callController.activeRoom
+
+    private val _activeCallsByConvId = MutableStateFlow<Map<String, ActiveCallSession>>(emptyMap())
+    val activeCallsByConvId: StateFlow<Map<String, ActiveCallSession>> = _activeCallsByConvId.asStateFlow()
+
+    private val _locallyIgnoredCallIds = MutableStateFlow<Set<String>>(emptySet())
+
+    val incomingRingingCall: StateFlow<ActiveCallSession?> = combine(
+        _activeCallsByConvId,
+        callUiState,
+        _locallyIgnoredCallIds
+    ) { callsMap, currentCall, ignoredIds ->
+        callsMap.values
+            .filter { call ->
+                val isSelfJoined = currentUserId in call.participantUids ||
+                    (currentCall.isInCall && currentCall.conversationId == call.conversationId)
+                val isDeclined = currentUserId in call.declinedUids ||
+                    call.conversationId in ignoredIds
+                call.participantUids.isNotEmpty() && !isSelfJoined && !isDeclined
+            }
+            .maxByOrNull { it.startedAt?.toDate()?.time ?: 0L }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = null
+    )
+
     private val seenConversationTimestamps = mutableMapOf<String, Long>()
     private var initialSnapshotProcessed = false
     private val activeRelayJobs = mutableMapOf<String, Job>()
+    private val activePurgeJobs = mutableMapOf<String, Job>()
+    private val activeCallJobs = mutableMapOf<String, Job>()
+    private var lastNotifiedCallKey: String? = null
     private var lastBtConnectedAddress: String? = null
 
     init {
         bootstrapUserSession()
         startRemoteRelayConversationSync()
         observeRelayConsumers()
+        observeCallSignalingWorkers()
+        observeIncomingCallAlerts()
         observeBluetoothAutoModeAndPackets()
         observeIncomingMessageAlerts()
     }
@@ -237,8 +279,9 @@ class ExynosViewModel(
     }
 
     /**
-     * Store-and-Forward Relay workers: listens to non-Bluetooth conversations so incoming messages
-     * are downloaded locally into Room and automatically cleared from Firestore server relay.
+     * Store-and-Forward Relay & Zero-Trace Purge workers:
+     * 1. Downloads incoming messages into Room and deletes them from server relay.
+     * 2. Executes DELETE_MSG / CLEAR_ALL / DELETE_BY_SENDER purges when offline peers reconnect.
      */
     private fun observeRelayConsumers() {
         viewModelScope.launch {
@@ -257,6 +300,7 @@ class ExynosViewModel(
                     val toCancel = activeRelayJobs.keys.filter { it !in targetMap }
                     toCancel.forEach { id ->
                         activeRelayJobs.remove(id)?.cancel()
+                        activePurgeJobs.remove(id)?.cancel()
                     }
                     targets.forEach { conv ->
                         if (activeRelayJobs[conv.id]?.isActive != true) {
@@ -273,8 +317,102 @@ class ExynosViewModel(
                                     .collect { /* consumed to Room + deleted from Firestore */ }
                             }
                         }
+                        if (activePurgeJobs[conv.id]?.isActive != true) {
+                            activePurgeJobs[conv.id] = viewModelScope.launch {
+                                repository.syncAndConsumePurgeDirectives(
+                                    userId = currentUserId,
+                                    conversationId = conv.id,
+                                    memberUids = conv.memberUids
+                                )
+                                    .catch { err ->
+                                        if (err is CancellationException) throw err
+                                        Log.w(TAG, "Purge stream paused for ${conv.id}: ${err.message}")
+                                    }
+                                    .collect { /* auto-wiped local vault */ }
+                            }
+                        }
                     }
                 }
+        }
+    }
+
+    private fun observeCallSignalingWorkers() {
+        viewModelScope.launch {
+            combine(conversationsState, _activeConversationId) { convState, activeId ->
+                val list = (convState as? UiState.Success)?.data.orEmpty()
+                    .filter { it.type != "BLUETOOTH" && !it.id.startsWith("bt_") }
+                val active = list.firstOrNull { it.id == activeId }
+                val others = list.filter { it.id != activeId }.take(10)
+                listOfNotNull(active) + others
+            }
+                .distinctUntilChanged { a, b -> a.map { it.id } == b.map { it.id } }
+                .collect { targets ->
+                    val targetIds = targets.map { it.id }.toSet()
+                    val toCancel = activeCallJobs.keys.filter { it !in targetIds }
+                    toCancel.forEach { id ->
+                        activeCallJobs.remove(id)?.cancel()
+                        _activeCallsByConvId.value = _activeCallsByConvId.value - id
+                    }
+                    targets.forEach { conv ->
+                        if (activeCallJobs[conv.id]?.isActive != true) {
+                            activeCallJobs[conv.id] = viewModelScope.launch {
+                                repository.observeActiveCall(conv.id)
+                                    .catch { err ->
+                                        if (err is CancellationException) throw err
+                                    }
+                                    .collect { session ->
+                                        val current = _activeCallsByConvId.value.toMutableMap()
+                                        if (session == null) {
+                                            current.remove(conv.id)
+                                            _locallyIgnoredCallIds.value = _locallyIgnoredCallIds.value - conv.id
+                                            NotificationHelper.cancelIncomingCallNotification(appContext, conv.id)
+                                        } else {
+                                            current[conv.id] = session
+                                        }
+                                        _activeCallsByConvId.value = current
+                                    }
+                            }
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun observeIncomingCallAlerts() {
+        viewModelScope.launch {
+            incomingRingingCall.collect { incoming ->
+                if (incoming == null) {
+                    lastNotifiedCallKey = null
+                    return@collect
+                }
+                if (!settingsState.value.notificationsEnabled) return@collect
+                val key = "${incoming.conversationId}:${incoming.startedAt?.seconds ?: 0L}:${incoming.initiatorId}"
+                if (key == lastNotifiedCallKey) return@collect
+                lastNotifiedCallKey = key
+
+                val title = if (incoming.conversationType == "GROUP") {
+                    incoming.conversationTitle.ifBlank { "Grup Meet" }
+                } else {
+                    incoming.initiatorName.ifBlank { incoming.conversationTitle }
+                }
+                val subtitle = if (incoming.conversationType == "GROUP") {
+                    if (incoming.isVideoCall) {
+                        "${incoming.initiatorName} memulai Video Call Grup (${incoming.participantUids.size} peserta)"
+                    } else {
+                        "${incoming.initiatorName} memulai Voice Call Grup (${incoming.participantUids.size} peserta)"
+                    }
+                } else {
+                    if (incoming.isVideoCall) "Panggilan Video Masuk • ExynosGram" else "Panggilan Suara Masuk • ExynosGram"
+                }
+
+                NotificationHelper.showIncomingCallNotification(
+                    context = appContext,
+                    conversationId = incoming.conversationId,
+                    callerTitle = title,
+                    subtitle = subtitle,
+                    isVideoCall = incoming.isVideoCall
+                )
+            }
         }
     }
 
@@ -385,8 +523,11 @@ class ExynosViewModel(
                     }
                     "DELETE" -> {
                         if (pkt.messageId.isNotBlank()) {
-                            repository.deleteMessage(btConvId, pkt.messageId)
+                            repository.deleteMessage(btConvId, pkt.messageId, forEveryone = false)
                         }
+                    }
+                    "CLEAR_ALL" -> {
+                        repository.clearLocalChatHistory(currentUserId, btConvId)
                     }
                 }
             }
@@ -782,18 +923,39 @@ class ExynosViewModel(
         }
     }
 
-    fun clearLocalChatHistory(conversationId: String) {
+    fun clearChatHistory(conversationId: String, forEveryone: Boolean = true) {
         viewModelScope.launch {
-            repository.clearLocalChatHistory(currentUserId, conversationId)
-            _statusBanner.value = "Riwayat pesan lokal dibersihkan"
+            if (forEveryone) {
+                if (conversationId.startsWith("bt_") &&
+                    bluetoothConnectionState.value is BluetoothConnectionState.Connected
+                ) {
+                    bluetoothManager.sendPacket(
+                        BluetoothWirePacket(
+                            kind = "CLEAR_ALL",
+                            senderId = currentUserId
+                        )
+                    )
+                }
+                repository.clearChatForEveryone(conversationId)
+                    .onSuccess {
+                        _statusBanner.value = "Semua riwayat chat dihapus tanpa sisa untuk semua pihak"
+                    }
+                    .onFailure { e ->
+                        _statusBanner.value = e.localizedMessage ?: "Gagal membersihkan riwayat chat"
+                    }
+            } else {
+                repository.clearLocalChatHistory(currentUserId, conversationId)
+                _statusBanner.value = "Riwayat pesan di HP Anda dibersihkan"
+            }
         }
     }
 
-    fun deleteMessage(conversationId: String, messageId: String) {
+    fun deleteMessage(conversationId: String, messageId: String, forEveryone: Boolean = true) {
         viewModelScope.launch {
-            repository.deleteMessage(conversationId, messageId)
+            repository.deleteMessage(conversationId, messageId, forEveryone = forEveryone)
                 .onSuccess {
-                    if (conversationId.startsWith("bt_") &&
+                    if (forEveryone &&
+                        conversationId.startsWith("bt_") &&
                         bluetoothConnectionState.value is BluetoothConnectionState.Connected
                     ) {
                         bluetoothManager.sendPacket(
@@ -807,6 +969,24 @@ class ExynosViewModel(
                 }
                 .onFailure { e ->
                     _statusBanner.value = e.localizedMessage ?: "Gagal menghapus pesan"
+                }
+        }
+    }
+
+    fun deleteConversationCompletely(conversationId: String, onDeleted: () -> Unit = {}) {
+        viewModelScope.launch {
+            activeRelayJobs.remove(conversationId)?.cancel()
+            activePurgeJobs.remove(conversationId)?.cancel()
+            repository.deleteConversationCompletely(conversationId)
+                .onSuccess {
+                    if (_activeConversationId.value == conversationId) {
+                        selectConversation(null)
+                    }
+                    _statusBanner.value = "Obrolan & seluruh data terunduh dihapus permanen"
+                    onDeleted()
+                }
+                .onFailure { e ->
+                    _statusBanner.value = e.localizedMessage ?: "Gagal menghapus obrolan"
                 }
         }
     }
@@ -865,15 +1045,221 @@ class ExynosViewModel(
         }
     }
 
-    fun leaveGroup(conversationId: String, onLeft: () -> Unit) {
+    fun updateGroupInfo(conversationId: String, title: String, description: String?) {
         viewModelScope.launch {
-            repository.leaveGroup(conversationId)
+            repository.updateGroupInfo(conversationId, title, description)
+                .onSuccess { _statusBanner.value = "Info grup diperbarui" }
+                .onFailure { _statusBanner.value = it.localizedMessage ?: "Gagal memperbarui info grup" }
+        }
+    }
+
+    fun regenerateGroupInviteCode(conversationId: String) {
+        viewModelScope.launch {
+            repository.regenerateGroupInviteCode(conversationId)
+                .onSuccess { newCode -> _statusBanner.value = "Kode undangan baru: $newCode (kode lama hangus)" }
+                .onFailure { _statusBanner.value = it.localizedMessage ?: "Gagal memperbarui kode undangan" }
+        }
+    }
+
+    fun toggleGroupAdmin(conversationId: String, targetUid: String, makeAdmin: Boolean) {
+        viewModelScope.launch {
+            repository.toggleGroupAdmin(conversationId, targetUid, makeAdmin)
                 .onSuccess {
-                    _statusBanner.value = "Anda telah keluar dari grup"
+                    _statusBanner.value = if (makeAdmin) "Anggota dipromosikan menjadi Admin" else "Jabatan Admin dicabut"
+                }
+                .onFailure { _statusBanner.value = it.localizedMessage ?: "Gagal mengubah status Admin" }
+        }
+    }
+
+    fun toggleMuteMember(conversationId: String, targetUid: String, mute: Boolean) {
+        viewModelScope.launch {
+            repository.toggleMuteMember(conversationId, targetUid, mute)
+                .onSuccess {
+                    _statusBanner.value = if (mute) "Anggota dibisukan (tidak bisa kirim pesan)" else "Anggota diizinkan mengirim pesan kembali"
+                }
+                .onFailure { _statusBanner.value = it.localizedMessage ?: "Gagal mengubah status bisu" }
+        }
+    }
+
+    fun setOnlyAdminsCanPost(conversationId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setOnlyAdminsCanPost(conversationId, enabled)
+                .onSuccess {
+                    _statusBanner.value = if (enabled) "Mode Pengumuman aktif: Hanya Admin bisa mengirim pesan" else "Semua anggota diizinkan mengirim pesan"
+                }
+                .onFailure { _statusBanner.value = it.localizedMessage ?: "Gagal mengubah mode grup" }
+        }
+    }
+
+    fun kickMember(conversationId: String, targetUid: String, wipeTheirMessages: Boolean = true) {
+        viewModelScope.launch {
+            repository.kickMember(conversationId, targetUid, wipeTheirMessages)
+                .onSuccess {
+                    _statusBanner.value = if (wipeTheirMessages) {
+                        "Anggota dikeluarkan & seluruh pesannya dihapus dari semua HP"
+                    } else {
+                        "Anggota dikeluarkan dari grup"
+                    }
+                }
+                .onFailure { _statusBanner.value = it.localizedMessage ?: "Gagal mengeluarkan anggota" }
+        }
+    }
+
+    fun banMember(conversationId: String, targetUid: String) {
+        viewModelScope.launch {
+            repository.banMember(conversationId, targetUid)
+                .onSuccess {
+                    _statusBanner.value = "Anggota diblokir permanen & datanya dibersihkan"
+                }
+                .onFailure { _statusBanner.value = it.localizedMessage ?: "Gagal memblokir anggota" }
+        }
+    }
+
+    fun unbanMember(conversationId: String, targetUid: String) {
+        viewModelScope.launch {
+            repository.unbanMember(conversationId, targetUid)
+                .onSuccess { _statusBanner.value = "Blokir dibuka (pengguna dapat diundang kembali)" }
+                .onFailure { _statusBanner.value = it.localizedMessage ?: "Gagal membuka blokir" }
+        }
+    }
+
+    fun leaveGroup(conversationId: String, wipeMyMessages: Boolean = true, onLeft: () -> Unit) {
+        viewModelScope.launch {
+            activeRelayJobs.remove(conversationId)?.cancel()
+            activePurgeJobs.remove(conversationId)?.cancel()
+            repository.leaveGroup(conversationId, wipeMyMessages)
+                .onSuccess {
+                    if (_activeConversationId.value == conversationId) {
+                        selectConversation(null)
+                    }
+                    _statusBanner.value = if (wipeMyMessages) {
+                        "Keluar grup & semua pesan Anda dihapus dari grup"
+                    } else {
+                        "Anda telah keluar dari grup"
+                    }
                     onLeft()
                 }
                 .onFailure { _statusBanner.value = it.localizedMessage ?: "Gagal keluar dari grup" }
         }
+    }
+
+    fun startOrJoinCall(conversation: Conversation, withVideo: Boolean) {
+        if (conversation.type == "BLUETOOTH" || conversation.id.startsWith("bt_")) {
+            _statusBanner.value = "Panggilan LiveKit memerlukan koneksi internet (tidak tersedia di chat Bluetooth offline)."
+            return
+        }
+        NotificationHelper.cancelIncomingCallNotification(appContext, conversation.id)
+        _locallyIgnoredCallIds.value = _locallyIgnoredCallIds.value - conversation.id
+
+        viewModelScope.launch {
+            val hasMic = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasCamera = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+
+            repository.startOrJoinCallSession(
+                conversation = conversation,
+                withVideo = withVideo,
+                displayName = currentDisplayName()
+            ).onSuccess { session ->
+                callController.joinRoom(
+                    conversationId = session.conversationId,
+                    conversationTitle = session.conversationTitle,
+                    conversationType = session.conversationType,
+                    roomName = session.roomName,
+                    displayName = currentDisplayName(),
+                    startWithVideo = withVideo,
+                    hasMicPermission = hasMic,
+                    hasCameraPermission = hasCamera
+                )
+            }.onFailure { e ->
+                _statusBanner.value = e.localizedMessage ?: "Gagal memulai panggilan"
+            }
+        }
+    }
+
+    fun answerIncomingCallById(conversationId: String, withVideo: Boolean) {
+        NotificationHelper.cancelIncomingCallNotification(appContext, conversationId)
+        val convList = (conversationsState.value as? UiState.Success)?.data.orEmpty()
+        val conv = convList.firstOrNull { it.id == conversationId }
+        if (conv != null) {
+            startOrJoinCall(conv, withVideo)
+            return
+        }
+        val session = _activeCallsByConvId.value[conversationId] ?: return
+        answerIncomingCall(session, withVideo)
+    }
+
+    fun answerIncomingCall(session: ActiveCallSession, withVideo: Boolean) {
+        val conv = Conversation(
+            id = session.conversationId,
+            type = session.conversationType,
+            title = session.conversationTitle,
+            memberUids = session.participantUids,
+            memberNames = session.participantNames
+        )
+        startOrJoinCall(conv, withVideo)
+    }
+
+    fun declineIncomingCall(conversationId: String) {
+        NotificationHelper.cancelIncomingCallNotification(appContext, conversationId)
+        _locallyIgnoredCallIds.value = _locallyIgnoredCallIds.value + conversationId
+        viewModelScope.launch {
+            repository.declineCallSession(conversationId)
+        }
+    }
+
+    fun leaveActiveCall() {
+        val convId = callUiState.value.conversationId
+        callController.disconnect()
+        if (convId.isNotBlank()) {
+            NotificationHelper.cancelIncomingCallNotification(appContext, convId)
+            viewModelScope.launch {
+                repository.leaveCallSession(convId)
+            }
+        }
+    }
+
+    fun setCallMinimized(minimized: Boolean) {
+        callController.setMinimized(minimized)
+    }
+
+    fun toggleCallMicrophone() {
+        viewModelScope.launch {
+            val hasMic = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val ok = callController.toggleMicrophone(hasMic)
+            if (!ok && !hasMic) {
+                _statusBanner.value = "Izin mikrofon diperlukan untuk mengaktifkan suara."
+            }
+        }
+    }
+
+    fun toggleCallCamera() {
+        viewModelScope.launch {
+            val hasCamera = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            val ok = callController.toggleCamera(hasCamera)
+            if (!ok && !hasCamera) {
+                _statusBanner.value = "Izin kamera diperlukan untuk menyalakan video."
+            }
+        }
+    }
+
+    fun switchCallCamera() {
+        callController.switchCamera()
+    }
+
+    fun toggleCallSpeaker() {
+        callController.toggleSpeaker()
     }
 
     private fun currentDisplayName(): String {
@@ -883,6 +1269,11 @@ class ExynosViewModel(
     }
 
     override fun onCleared() {
+        val activeConv = callUiState.value.conversationId
+        callController.release()
+        if (activeConv.isNotBlank()) {
+            NotificationHelper.cancelIncomingCallNotification(appContext, activeConv)
+        }
         bluetoothManager.close()
         super.onCleared()
     }

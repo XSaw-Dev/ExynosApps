@@ -66,6 +66,10 @@ data class Conversation(
     val creatorId: String = "",
     val memberUids: List<String> = emptyList(),
     val memberNames: Map<String, String> = emptyMap(),
+    val adminUids: List<String> = emptyList(),
+    val mutedUids: List<String> = emptyList(),
+    val bannedUids: List<String> = emptyList(),
+    val onlyAdminsCanPost: Boolean = false,
     val inviteCode: String? = null,
     val lastJoinCode: String? = null,
     val lastMessageText: String = "",
@@ -82,6 +86,17 @@ data class Conversation(
         if (type == "BLUETOOTH") return title.ifBlank { "Perangkat Bluetooth" }
         val otherEntry = memberNames.entries.firstOrNull { it.key != currentUserId }
         return otherEntry?.value?.ifBlank { title } ?: title.ifBlank { "Obrolan" }
+    }
+
+    fun isOwner(uid: String): Boolean = creatorId == uid
+
+    fun isAdmin(uid: String): Boolean = creatorId == uid || uid in adminUids
+
+    fun isMuted(uid: String): Boolean = uid in mutedUids
+
+    fun canPost(uid: String): Boolean {
+        if (type != "GROUP") return true
+        return !isMuted(uid) && (!onlyAdminsCanPost || isAdmin(uid))
     }
 }
 
@@ -112,6 +127,19 @@ data class ChatMessage(
     val transport: String = "RELAY",
     val serverCleared: Boolean = false,
     val pinnedLocally: Boolean = false,
+    @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class RelayPurgeDirective(
+    @DocumentId val id: String = "",
+    val conversationId: String = "",
+    val action: String = "DELETE_MSG",
+    val actorId: String = "",
+    val targetMessageId: String? = null,
+    val targetSenderId: String? = null,
+    val ackBy: List<String> = emptyList(),
     @ServerTimestamp val createdAt: Timestamp? = null
 )
 
@@ -148,6 +176,28 @@ enum class CompressionPreset(
         fun fromRaw(raw: String?): CompressionPreset =
             entries.firstOrNull { it.name == raw } ?: ECO
     }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class ActiveCallSession(
+    @DocumentId val id: String = "current",
+    val conversationId: String = "",
+    val conversationTitle: String = "",
+    val conversationType: String = "DIRECT",
+    val roomName: String = "",
+    val initiatorId: String = "",
+    val initiatorName: String = "",
+    val callType: String = "VOICE",
+    val status: String = "ACTIVE",
+    val participantUids: List<String> = emptyList(),
+    val participantNames: Map<String, String> = emptyMap(),
+    val declinedUids: List<String> = emptyList(),
+    @ServerTimestamp val startedAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    val isVideoCall: Boolean
+        get() = callType == "VIDEO"
 }
 
 sealed interface UiState<out T> {

@@ -98,6 +98,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.PendingCallAction
 import com.example.R
 import com.example.bluetooth.BluetoothConnectionState
 import com.example.data.model.Conversation
@@ -126,6 +127,8 @@ private enum class ChatFilter(val label: String) {
 fun ExynosHomeScreen(
     viewModel: ExynosViewModel,
     initialConversationId: String?,
+    pendingCallAction: PendingCallAction? = null,
+    onConsumeCallAction: () -> Unit = {},
     appScope: CoroutineScope
 ) {
     val context = LocalContext.current
@@ -157,6 +160,11 @@ fun ExynosHomeScreen(
     val pairedBtDevices by viewModel.pairedBluetoothDevices.collectAsStateWithLifecycle()
     val discoveredBtDevices by viewModel.discoveredBluetoothDevices.collectAsStateWithLifecycle()
 
+    val callUiState by viewModel.callUiState.collectAsStateWithLifecycle()
+    val liveKitRoom by viewModel.liveKitRoom.collectAsStateWithLifecycle()
+    val activeCallsByConvId by viewModel.activeCallsByConvId.collectAsStateWithLifecycle()
+    val incomingRingingCall by viewModel.incomingRingingCall.collectAsStateWithLifecycle()
+
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var chatFilter by rememberSaveable { mutableStateOf(ChatFilter.ALL) }
@@ -170,6 +178,12 @@ fun ExynosHomeScreen(
         if (!initialConversationId.isNullOrBlank()) {
             viewModel.selectConversation(initialConversationId)
         }
+    }
+
+    LaunchedEffect(pendingCallAction) {
+        val action = pendingCallAction ?: return@LaunchedEffect
+        viewModel.answerIncomingCallById(action.conversationId, action.withVideo)
+        onConsumeCallAction()
     }
 
     LaunchedEffect(statusBanner) {
@@ -212,50 +226,90 @@ fun ExynosHomeScreen(
         }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val isExpandedLayout = maxWidth >= 600.dp
+    Box(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val isExpandedLayout = maxWidth >= 600.dp
 
-        if (!isExpandedLayout && activeConversation != null) {
-            ChatRoomScreen(
-                conversation = activeConversation,
-                currentUserId = viewModel.currentUserId,
-                messagesState = activeMessagesState,
-                pendingCompressedImage = pendingCompressedImage,
-                isCompressingImage = isCompressingImage,
-                isSendingMessage = isSendingMessage,
-                tapToLoadImages = settings.tapToLoadImages,
-                showBackButton = true,
-                transportMode = transportMode,
-                replyingTo = replyingTo,
-                inChatSearchQuery = inChatSearchQuery,
-                bluetoothPeerTyping = bluetoothPeerTyping,
-                onBack = { viewModel.selectConversation(null) },
-                onPickImageUri = { uri -> viewModel.prepareCompressedImage(uri) },
-                onClearPendingImage = { viewModel.clearPendingImage() },
-                onSendMessage = { text -> viewModel.sendMessage(activeConversation.id, text) },
-                onReplyMessage = viewModel::setReplyTarget,
-                onClearReply = viewModel::clearReplyTarget,
-                onToggleReaction = { msg, emoji ->
-                    viewModel.toggleReaction(activeConversation.id, msg, emoji)
-                },
-                onTogglePinMessage = { msgId ->
-                    viewModel.togglePinMessage(activeConversation.id, msgId)
-                },
-                onDeleteMessage = { msgId -> viewModel.deleteMessage(activeConversation.id, msgId) },
-                onClearLocalHistory = { viewModel.clearLocalChatHistory(activeConversation.id) },
-                onInChatSearchChanged = viewModel::setInChatSearchQuery,
-                onTypingChanged = viewModel::sendBluetoothTyping,
-                onOpenBluetoothSheet = { showBluetoothSheet = true },
-                onAddMemberByHandle = { handle -> viewModel.addMemberToGroup(activeConversation.id, handle) },
-                onLeaveGroup = {
-                    viewModel.leaveGroup(activeConversation.id) {
-                        viewModel.selectConversation(null)
-                    }
-                },
-                statusBanner = statusBanner,
-                onClearBanner = viewModel::clearBanner
-            )
-        } else {
+            if (!isExpandedLayout && activeConversation != null) {
+                ChatRoomScreen(
+                    conversation = activeConversation,
+                    currentUserId = viewModel.currentUserId,
+                    messagesState = activeMessagesState,
+                    pendingCompressedImage = pendingCompressedImage,
+                    isCompressingImage = isCompressingImage,
+                    isSendingMessage = isSendingMessage,
+                    tapToLoadImages = settings.tapToLoadImages,
+                    showBackButton = true,
+                    transportMode = transportMode,
+                    replyingTo = replyingTo,
+                    inChatSearchQuery = inChatSearchQuery,
+                    bluetoothPeerTyping = bluetoothPeerTyping,
+                    onBack = { viewModel.selectConversation(null) },
+                    onPickImageUri = { uri -> viewModel.prepareCompressedImage(uri) },
+                    onClearPendingImage = { viewModel.clearPendingImage() },
+                    onSendMessage = { text -> viewModel.sendMessage(activeConversation.id, text) },
+                    onReplyMessage = viewModel::setReplyTarget,
+                    onClearReply = viewModel::clearReplyTarget,
+                    onToggleReaction = { msg, emoji ->
+                        viewModel.toggleReaction(activeConversation.id, msg, emoji)
+                    },
+                    onTogglePinMessage = { msgId ->
+                        viewModel.togglePinMessage(activeConversation.id, msgId)
+                    },
+                    onDeleteMessage = { msgId, forEveryone ->
+                        viewModel.deleteMessage(activeConversation.id, msgId, forEveryone)
+                    },
+                    onClearChatHistory = { forEveryone ->
+                        viewModel.clearChatHistory(activeConversation.id, forEveryone)
+                    },
+                    onDeleteConversation = {
+                        viewModel.deleteConversationCompletely(activeConversation.id) {
+                            viewModel.selectConversation(null)
+                        }
+                    },
+                    onInChatSearchChanged = viewModel::setInChatSearchQuery,
+                    onTypingChanged = viewModel::sendBluetoothTyping,
+                    onOpenBluetoothSheet = { showBluetoothSheet = true },
+                    onAddMemberByHandle = { handle -> viewModel.addMemberToGroup(activeConversation.id, handle) },
+                    onUpdateGroupInfo = { title, desc ->
+                        viewModel.updateGroupInfo(activeConversation.id, title, desc)
+                    },
+                    onRegenerateGroupInviteCode = {
+                        viewModel.regenerateGroupInviteCode(activeConversation.id)
+                    },
+                    onSetOnlyAdminsCanPost = { enabled ->
+                        viewModel.setOnlyAdminsCanPost(activeConversation.id, enabled)
+                    },
+                    onToggleGroupAdmin = { targetUid, makeAdmin ->
+                        viewModel.toggleGroupAdmin(activeConversation.id, targetUid, makeAdmin)
+                    },
+                    onToggleMuteMember = { targetUid, mute ->
+                        viewModel.toggleMuteMember(activeConversation.id, targetUid, mute)
+                    },
+                    onKickMember = { targetUid, wipeMessages ->
+                        viewModel.kickMember(activeConversation.id, targetUid, wipeMessages)
+                    },
+                    onBanMember = { targetUid ->
+                        viewModel.banMember(activeConversation.id, targetUid)
+                    },
+                    onUnbanMember = { targetUid ->
+                        viewModel.unbanMember(activeConversation.id, targetUid)
+                    },
+                    onLeaveGroup = { wipeMyMessages ->
+                        viewModel.leaveGroup(activeConversation.id, wipeMyMessages) {
+                            viewModel.selectConversation(null)
+                        }
+                    },
+                    activeCall = activeCallsByConvId[activeConversation.id],
+                    isCurrentUserInThisCall = callUiState.isInCall && callUiState.conversationId == activeConversation.id,
+                    onStartCall = { withVideo ->
+                        viewModel.startOrJoinCall(activeConversation, withVideo)
+                    },
+                    onOpenOngoingCall = { viewModel.setCallMinimized(false) },
+                    statusBanner = statusBanner,
+                    onClearBanner = viewModel::clearBanner
+                )
+            } else {
             Row(modifier = Modifier.fillMaxSize()) {
                 if (isExpandedLayout) {
                     NavigationRail(
@@ -603,17 +657,56 @@ fun ExynosHomeScreen(
                                                     onTogglePinMessage = { msgId ->
                                                         viewModel.togglePinMessage(activeConversation.id, msgId)
                                                     },
-                                                    onDeleteMessage = { msgId -> viewModel.deleteMessage(activeConversation.id, msgId) },
-                                                    onClearLocalHistory = { viewModel.clearLocalChatHistory(activeConversation.id) },
+                                                    onDeleteMessage = { msgId, forEveryone ->
+                                                        viewModel.deleteMessage(activeConversation.id, msgId, forEveryone)
+                                                    },
+                                                    onClearChatHistory = { forEveryone ->
+                                                        viewModel.clearChatHistory(activeConversation.id, forEveryone)
+                                                    },
+                                                    onDeleteConversation = {
+                                                        viewModel.deleteConversationCompletely(activeConversation.id) {
+                                                            viewModel.selectConversation(null)
+                                                        }
+                                                    },
                                                     onInChatSearchChanged = viewModel::setInChatSearchQuery,
                                                     onTypingChanged = viewModel::sendBluetoothTyping,
                                                     onOpenBluetoothSheet = { showBluetoothSheet = true },
                                                     onAddMemberByHandle = { handle -> viewModel.addMemberToGroup(activeConversation.id, handle) },
-                                                    onLeaveGroup = {
-                                                        viewModel.leaveGroup(activeConversation.id) {
+                                                    onUpdateGroupInfo = { title, desc ->
+                                                        viewModel.updateGroupInfo(activeConversation.id, title, desc)
+                                                    },
+                                                    onRegenerateGroupInviteCode = {
+                                                        viewModel.regenerateGroupInviteCode(activeConversation.id)
+                                                    },
+                                                    onSetOnlyAdminsCanPost = { enabled ->
+                                                        viewModel.setOnlyAdminsCanPost(activeConversation.id, enabled)
+                                                    },
+                                                    onToggleGroupAdmin = { targetUid, makeAdmin ->
+                                                        viewModel.toggleGroupAdmin(activeConversation.id, targetUid, makeAdmin)
+                                                    },
+                                                    onToggleMuteMember = { targetUid, mute ->
+                                                        viewModel.toggleMuteMember(activeConversation.id, targetUid, mute)
+                                                    },
+                                                    onKickMember = { targetUid, wipeMessages ->
+                                                        viewModel.kickMember(activeConversation.id, targetUid, wipeMessages)
+                                                    },
+                                                    onBanMember = { targetUid ->
+                                                        viewModel.banMember(activeConversation.id, targetUid)
+                                                    },
+                                                    onUnbanMember = { targetUid ->
+                                                        viewModel.unbanMember(activeConversation.id, targetUid)
+                                                    },
+                                                    onLeaveGroup = { wipeMyMessages ->
+                                                        viewModel.leaveGroup(activeConversation.id, wipeMyMessages) {
                                                             viewModel.selectConversation(null)
                                                         }
-                                                    }
+                                                    },
+                                                    activeCall = activeCallsByConvId[activeConversation.id],
+                                                    isCurrentUserInThisCall = callUiState.isInCall && callUiState.conversationId == activeConversation.id,
+                                                    onStartCall = { withVideo ->
+                                                        viewModel.startOrJoinCall(activeConversation, withVideo)
+                                                    },
+                                                    onOpenOngoingCall = { viewModel.setCallMinimized(false) }
                                                 )
                                             } else {
                                                 Column(
@@ -645,6 +738,37 @@ fun ExynosHomeScreen(
                 }
             }
         }
+
+        // Persistent Minimized Call Banner
+        MinimizedCallBanner(
+            callState = callUiState,
+            onExpand = { viewModel.setCallMinimized(false) },
+            onToggleMic = viewModel::toggleCallMicrophone,
+            onHangUp = viewModel::leaveActiveCall,
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
+
+        // Incoming Call / Group Meet Ring Overlay
+        IncomingCallOverlay(
+            incomingCall = incomingRingingCall,
+            onAcceptVoice = { session -> viewModel.answerIncomingCall(session, withVideo = false) },
+            onAcceptVideo = { session -> viewModel.answerIncomingCall(session, withVideo = true) },
+            onDecline = { session -> viewModel.declineIncomingCall(session.conversationId) },
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
+
+        // Fullscreen LiveKit Call Stage
+        LiveKitCallScreen(
+            callState = callUiState,
+            room = liveKitRoom,
+            onMinimize = { viewModel.setCallMinimized(true) },
+            onToggleMic = viewModel::toggleCallMicrophone,
+            onToggleCamera = viewModel::toggleCallCamera,
+            onSwitchCamera = viewModel::switchCallCamera,
+            onToggleSpeaker = viewModel::toggleCallSpeaker,
+            onHangUp = viewModel::leaveActiveCall
+        )
+    }
     }
 
     if (showBluetoothSheet) {

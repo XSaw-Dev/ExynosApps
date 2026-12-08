@@ -26,10 +26,27 @@ service cloud.firestore {
       return ts is timestamp && ts <= request.time;
     }
 
+    function convExists(conversationId) {
+      return exists(/databases/$(database)/documents/conversations/$(conversationId));
+    }
+
+    function convData(conversationId) {
+      return get(/databases/$(database)/documents/conversations/$(conversationId)).data;
+    }
+
     function isConversationMember(conversationId) {
       return isSignedIn() &&
-        exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
-        request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.memberUids;
+        convExists(conversationId) &&
+        request.auth.uid in convData(conversationId).memberUids;
+    }
+
+    function isConversationAdmin(conversationId) {
+      return isSignedIn() &&
+        convExists(conversationId) &&
+        (
+          convData(conversationId).creatorId == request.auth.uid ||
+          ('adminUids' in convData(conversationId) && request.auth.uid in convData(conversationId).adminUids)
+        );
     }
 
     function isValidUser(data) {
@@ -69,6 +86,10 @@ service cloud.firestore {
         data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 50 &&
         (data.memberUids.size() == 0 || data.memberUids[0] is string) &&
         data.memberNames is map && data.memberNames.size() >= 1 && data.memberNames.size() <= 50 &&
+        (!('adminUids' in data) || (data.adminUids is list && data.adminUids.size() <= 50)) &&
+        (!('mutedUids' in data) || (data.mutedUids is list && data.mutedUids.size() <= 50)) &&
+        (!('bannedUids' in data) || (data.bannedUids is list && data.bannedUids.size() <= 100)) &&
+        (!('onlyAdminsCanPost' in data) || data.onlyAdminsCanPost is bool) &&
         (!('inviteCode' in data) || data.inviteCode == null || (data.inviteCode is string && data.inviteCode.size() >= 6 && data.inviteCode.size() <= 16 && data.inviteCode.matches('^[A-Z0-9]+$'))) &&
         (!('lastJoinCode' in data) || data.lastJoinCode == null || (data.lastJoinCode is string && data.lastJoinCode.size() >= 6 && data.lastJoinCode.size() <= 16 && data.lastJoinCode.matches('^[A-Z0-9]+$'))) &&
         data.lastMessageText is string && data.lastMessageText.size() <= 160 &&
@@ -84,7 +105,7 @@ service cloud.firestore {
         data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
         data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 60 &&
         data.type in ['TEXT', 'IMAGE', 'SYSTEM'] &&
-        data.text is string && data.text.size() <= 1000 &&
+        data.text is string && data.text.size() <= 4000 &&
         (
           (data.type == 'IMAGE' && ('imageData' in data) && data.imageData is string && data.imageData.size() >= 8 && data.imageData.size() <= 350000) ||
           (data.type != 'IMAGE' && data.text.size() >= 1 && !('imageData' in data))
@@ -99,6 +120,32 @@ service cloud.firestore {
         (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 50)) &&
         (!('downloadedBy' in data) || (data.downloadedBy is list && data.downloadedBy.size() <= 50)) &&
         isValidTimestamp(data.createdAt);
+    }
+
+    function isValidPurge(data) {
+      return isValidId(data.conversationId) &&
+        data.action in ['DELETE_MSG', 'CLEAR_ALL', 'DELETE_BY_SENDER'] &&
+        data.actorId is string && data.actorId.size() >= 1 && data.actorId.size() <= 128 &&
+        (!('targetMessageId' in data) || data.targetMessageId == null || isValidId(data.targetMessageId)) &&
+        (!('targetSenderId' in data) || data.targetSenderId == null || (data.targetSenderId is string && data.targetSenderId.size() <= 128)) &&
+        (!('ackBy' in data) || (data.ackBy is list && data.ackBy.size() <= 50)) &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidActiveCall(data) {
+      return isValidId(data.conversationId) &&
+        data.conversationTitle is string && data.conversationTitle.size() >= 1 && data.conversationTitle.size() <= 80 &&
+        data.conversationType in ['DIRECT', 'GROUP'] &&
+        isValidId(data.roomName) &&
+        data.initiatorId is string && data.initiatorId.size() >= 1 && data.initiatorId.size() <= 128 &&
+        data.initiatorName is string && data.initiatorName.size() >= 1 && data.initiatorName.size() <= 60 &&
+        data.callType in ['VOICE', 'VIDEO'] &&
+        data.status == 'ACTIVE' &&
+        data.participantUids is list && data.participantUids.size() <= 50 &&
+        data.participantNames is map && data.participantNames.size() <= 50 &&
+        (!('declinedUids' in data) || (data.declinedUids is list && data.declinedUids.size() <= 50)) &&
+        isValidTimestamp(data.startedAt) &&
+        isValidTimestamp(data.updatedAt);
     }
 
     // 1. Private User Profile (PII isolated to owner)
@@ -167,7 +214,7 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(inviteCode) && existing().creatorId == request.auth.uid;
     }
 
-    // 4. Conversations (Direct & Group)
+    // 4. Conversations (Direct & Moderated Group)
     match /conversations/{conversationId} {
       allow get: if isSignedIn() && isValidId(conversationId) && (resource == null || request.auth.uid in existing().memberUids);
       allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
@@ -177,7 +224,7 @@ service cloud.firestore {
         incoming().creatorId == request.auth.uid &&
         request.auth.uid in incoming().memberUids &&
         incoming().keys().hasAll(['type', 'title', 'creatorId', 'memberUids', 'memberNames', 'lastMessageText', 'lastMessageSenderId', 'lastMessageType', 'lastMessageAt', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['type', 'title', 'description', 'creatorId', 'memberUids', 'memberNames', 'inviteCode', 'lastMessageText', 'lastMessageSenderId', 'lastMessageType', 'lastMessageAt', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['type', 'title', 'description', 'creatorId', 'memberUids', 'memberNames', 'adminUids', 'mutedUids', 'bannedUids', 'onlyAdminsCanPost', 'inviteCode', 'lastMessageText', 'lastMessageSenderId', 'lastMessageType', 'lastMessageAt', 'createdAt', 'updatedAt']) &&
         (incoming().type != 'GROUP' || ('inviteCode' in incoming() && incoming().inviteCode is string)) &&
         isValidConversation(incoming());
 
@@ -188,22 +235,36 @@ service cloud.firestore {
         incoming().type == existing().type &&
         incoming().createdAt == existing().createdAt &&
         (
-          // Action 1: Member updates last-message summary after sending a message
+          // Action 1: Member updates last-message summary after sending or clearing chat
           (
             request.auth.uid in existing().memberUids &&
             incoming().memberUids == existing().memberUids &&
             incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageText', 'lastMessageSenderId', 'lastMessageType', 'lastMessageAt', 'updatedAt'])
           ) ||
-          // Action 2: Group creator edits group info or manages members
+          // Action 2: Group Owner or Co-Admin performs moderation / info updates
           (
             existing().type == 'GROUP' &&
-            existing().creatorId == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'memberUids', 'memberNames', 'updatedAt'])
+            (
+              existing().creatorId == request.auth.uid ||
+              ('adminUids' in existing() && request.auth.uid in existing().adminUids)
+            ) &&
+            existing().creatorId in incoming().memberUids &&
+            (!('mutedUids' in incoming()) || !(existing().creatorId in incoming().mutedUids)) &&
+            (!('bannedUids' in incoming()) || !(existing().creatorId in incoming().bannedUids)) &&
+            (
+              existing().creatorId == request.auth.uid ||
+              (
+                (!('adminUids' in existing()) ? !('adminUids' in incoming()) : incoming().adminUids == existing().adminUids) &&
+                (!('inviteCode' in existing()) ? !('inviteCode' in incoming()) : incoming().inviteCode == existing().inviteCode)
+              )
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'memberUids', 'memberNames', 'adminUids', 'mutedUids', 'bannedUids', 'onlyAdminsCanPost', 'inviteCode', 'updatedAt'])
           ) ||
-          // Action 3: Signed-in user joins GROUP using valid invite code
+          // Action 3: Signed-in non-banned user joins GROUP using valid invite code
           (
             existing().type == 'GROUP' &&
             !(request.auth.uid in existing().memberUids) &&
+            (!('bannedUids' in existing()) || !(request.auth.uid in existing().bannedUids)) &&
             ('inviteCode' in existing()) &&
             existing().inviteCode is string &&
             incoming().lastJoinCode == existing().inviteCode &&
@@ -212,7 +273,7 @@ service cloud.firestore {
             request.auth.uid in incoming().memberUids &&
             incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'memberNames', 'lastJoinCode', 'updatedAt'])
           ) ||
-          // Action 4: Non-creator member leaves GROUP
+          // Action 4: Non-creator member leaves GROUP cleanly (and removes self from adminUids if present)
           (
             existing().type == 'GROUP' &&
             request.auth.uid in existing().memberUids &&
@@ -220,13 +281,20 @@ service cloud.firestore {
             !(request.auth.uid in incoming().memberUids) &&
             existing().memberUids.hasAll(incoming().memberUids) &&
             incoming().memberUids.size() == existing().memberUids.size() - 1 &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'memberNames', 'updatedAt'])
+            (!('adminUids' in incoming()) || !(request.auth.uid in incoming().adminUids)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'memberNames', 'adminUids', 'updatedAt'])
           )
         );
 
-      allow delete: if isSignedIn() && isValidId(conversationId) && existing().creatorId == request.auth.uid;
+      // Owner can delete GROUP; either member in a 1-on-1 DIRECT chat can delete it for both without needing mutual consent
+      allow delete: if isSignedIn() &&
+        isValidId(conversationId) &&
+        (
+          existing().creatorId == request.auth.uid ||
+          (existing().type == 'DIRECT' && request.auth.uid in existing().memberUids)
+        );
 
-      // 5. Messages Subcollection
+      // 5. Messages Subcollection (Store-and-Forward Relay)
       match /messages/{messageId} {
         allow get: if isSignedIn() && isValidId(conversationId) && isValidId(messageId) && isConversationMember(conversationId);
         allow list: if isSignedIn() && isValidId(conversationId) && isConversationMember(conversationId);
@@ -239,7 +307,14 @@ service cloud.firestore {
           incoming().keys().hasAll(['conversationId', 'senderId', 'senderName', 'type', 'text', 'createdAt']) &&
           incoming().keys().hasOnly(['conversationId', 'senderId', 'senderName', 'type', 'text', 'imageData', 'imageWidth', 'imageHeight', 'originalBytes', 'compressedBytes', 'replyToId', 'replyToSender', 'replyToText', 'reactions', 'downloadedBy', 'createdAt']) &&
           isValidMessage(incoming()) &&
-          isConversationMember(conversationId);
+          isConversationMember(conversationId) &&
+          (
+            convData(conversationId).type != 'GROUP' ||
+            (
+              (!('mutedUids' in convData(conversationId)) || !(request.auth.uid in convData(conversationId).mutedUids)) &&
+              (!('onlyAdminsCanPost' in convData(conversationId)) || !convData(conversationId).onlyAdminsCanPost || isConversationAdmin(conversationId))
+            )
+          );
 
         allow update: if isSignedIn() &&
           isValidId(conversationId) &&
@@ -258,6 +333,79 @@ service cloud.firestore {
           isValidId(conversationId) &&
           isValidId(messageId) &&
           isConversationMember(conversationId);
+      }
+
+      // 6. Zero-Trace Purge Directives (Offline-to-Online Auto-Wipe)
+      match /purges/{purgeId} {
+        allow get, list: if isSignedIn() && isValidId(conversationId) && isConversationMember(conversationId);
+
+        allow create: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(purgeId) &&
+          isConversationMember(conversationId) &&
+          incoming().actorId == request.auth.uid &&
+          incoming().conversationId == conversationId &&
+          incoming().keys().hasAll(['conversationId', 'action', 'actorId', 'createdAt']) &&
+          incoming().keys().hasOnly(['conversationId', 'action', 'actorId', 'targetMessageId', 'targetSenderId', 'ackBy', 'createdAt']) &&
+          isValidPurge(incoming()) &&
+          (incoming().action != 'CLEAR_ALL' || convData(conversationId).type == 'DIRECT' || isConversationAdmin(conversationId)) &&
+          (incoming().action != 'DELETE_BY_SENDER' || incoming().targetSenderId == request.auth.uid || isConversationAdmin(conversationId));
+
+        allow update: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(purgeId) &&
+          isConversationMember(conversationId) &&
+          incoming().conversationId == existing().conversationId &&
+          incoming().action == existing().action &&
+          incoming().actorId == existing().actorId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['ackBy']) &&
+          isValidPurge(incoming());
+
+        allow delete: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(purgeId) &&
+          isConversationMember(conversationId);
+      }
+
+      // 7. LiveKit Voice/Video & Group Meet Signaling
+      match /active_call/{callDocId} {
+        allow get, list: if isSignedIn() &&
+          isValidId(conversationId) &&
+          callDocId == 'current' &&
+          isConversationMember(conversationId);
+
+        allow create: if isSignedIn() &&
+          isValidId(conversationId) &&
+          callDocId == 'current' &&
+          isConversationMember(conversationId) &&
+          incoming().conversationId == conversationId &&
+          incoming().initiatorId == request.auth.uid &&
+          request.auth.uid in incoming().participantUids &&
+          incoming().keys().hasAll(['conversationId', 'conversationTitle', 'conversationType', 'roomName', 'initiatorId', 'initiatorName', 'callType', 'status', 'participantUids', 'participantNames', 'startedAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['conversationId', 'conversationTitle', 'conversationType', 'roomName', 'initiatorId', 'initiatorName', 'callType', 'status', 'participantUids', 'participantNames', 'declinedUids', 'startedAt', 'updatedAt']) &&
+          isValidActiveCall(incoming());
+
+        allow update: if isSignedIn() &&
+          isValidId(conversationId) &&
+          callDocId == 'current' &&
+          isConversationMember(conversationId) &&
+          isValidActiveCall(incoming()) &&
+          incoming().conversationId == existing().conversationId &&
+          incoming().conversationType == existing().conversationType &&
+          incoming().roomName == existing().roomName &&
+          incoming().startedAt == existing().startedAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['callType', 'participantUids', 'participantNames', 'declinedUids', 'initiatorId', 'initiatorName', 'updatedAt']);
+
+        allow delete: if isSignedIn() &&
+          isValidId(conversationId) &&
+          callDocId == 'current' &&
+          isConversationMember(conversationId) &&
+          (
+            existing().conversationType == 'DIRECT' ||
+            existing().participantUids.size() <= 1 ||
+            isConversationAdmin(conversationId)
+          );
       }
     }
   }

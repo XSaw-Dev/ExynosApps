@@ -7,4 +7,6 @@
     <string name="tab_profile">Profil</string>
     <string name="channel_messages_name">Pesan Real-Time</string>
     <string name="channel_messages_desc">Notifikasi ringan untuk pesan baru ExynosGram</string>
+    <string name="channel_calls_name">Panggilan Suara &amp; Video</string>
+    <string name="channel_calls_desc">Notifikasi panggilan masuk dan panggilan grup berlangsung</string>
 </resources>

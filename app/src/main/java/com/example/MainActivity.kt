@@ -29,18 +29,29 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 
+data class PendingCallAction(
+    val conversationId: String,
+    val withVideo: Boolean,
+    val nonce: Long = System.currentTimeMillis()
+)
+
 class MainActivity : ComponentActivity() {
     private var notificationConversationId by mutableStateOf<String?>(null)
+    private var pendingCallAction by mutableStateOf<PendingCallAction?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         NotificationHelper.ensureChannel(this)
-        notificationConversationId = intent?.getStringExtra(NotificationHelper.EXTRA_CONVERSATION_ID)
+        handleIncomingIntent(intent)
 
         setContent {
             ExynosGramTheme {
-                ExynosGramApp(initialConversationId = notificationConversationId)
+                ExynosGramApp(
+                    initialConversationId = notificationConversationId,
+                    pendingCallAction = pendingCallAction,
+                    onConsumeCallAction = { pendingCallAction = null }
+                )
             }
         }
     }
@@ -48,12 +59,32 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
         notificationConversationId = intent.getStringExtra(NotificationHelper.EXTRA_CONVERSATION_ID)
+        val callConvId = intent.getStringExtra(NotificationHelper.EXTRA_CALL_CONVERSATION_ID)
+        val callAction = intent.getStringExtra(NotificationHelper.EXTRA_CALL_ACTION)
+        if (!callConvId.isNullOrBlank() && callAction == NotificationHelper.CALL_ACTION_ANSWER) {
+            val withVideo = intent.getBooleanExtra(NotificationHelper.EXTRA_CALL_WITH_VIDEO, false)
+            pendingCallAction = PendingCallAction(
+                conversationId = callConvId,
+                withVideo = withVideo,
+                nonce = System.nanoTime()
+            )
+            intent.removeExtra(NotificationHelper.EXTRA_CALL_ACTION)
+        }
     }
 }
 
 @Composable
-fun ExynosGramApp(initialConversationId: String?) {
+fun ExynosGramApp(
+    initialConversationId: String?,
+    pendingCallAction: PendingCallAction?,
+    onConsumeCallAction: () -> Unit
+) {
     var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
     val appScope = rememberCoroutineScope()
 
@@ -95,6 +126,8 @@ fun ExynosGramApp(initialConversationId: String?) {
             ExynosHomeScreen(
                 viewModel = viewModel,
                 initialConversationId = initialConversationId,
+                pendingCallAction = pendingCallAction,
+                onConsumeCallAction = onConsumeCallAction,
                 appScope = appScope
             )
         }

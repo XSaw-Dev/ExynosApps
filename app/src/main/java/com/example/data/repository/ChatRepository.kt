@@ -5,14 +5,17 @@ import com.example.data.local.ExynosLocalDatabase
 import com.example.data.local.LocalChatDao
 import com.example.data.local.LocalConversationEntity
 import com.example.data.local.LocalMessageEntity
+import com.example.data.model.ActiveCallSession
 import com.example.data.model.ChatMessage
 import com.example.data.model.Conversation
+import com.example.data.model.RelayPurgeDirective
 import com.example.data.model.UserHandle
 import com.example.data.model.UserProfile
 import com.example.data.remote.FirestoreProvider
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
 import com.example.util.CompressedImageResult
+import com.example.util.ImageMemoryCache
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -611,8 +614,122 @@ class ChatRepository(
                         if (entities.isNotEmpty()) {
                             dao.upsertConversations(entities)
                         }
+
+                        // Offline-to-online zero-trace auto-wipe:
+                        // If a relay group/DM disappeared from server (deleted, left, kicked, or banned),
+                        // immediately wipe all downloaded messages and media from this device's Room vault.
+                        if (!snapshot.metadata.isFromCache) {
+                            val remoteIds = remoteList.map { it.id }.toSet()
+                            val localConvs = dao.getConversationsSnapshot(userId)
+                            var wipedAny = false
+                            localConvs.forEach { local ->
+                                val isBluetooth = local.type == "BLUETOOTH" || local.id.startsWith("bt_")
+                                if (!isBluetooth && local.id !in remoteIds) {
+                                    dao.clearConversationMessages(userId, local.id)
+                                    dao.deleteConversation(userId, local.id)
+                                    wipedAny = true
+                                }
+                            }
+                            if (wipedAny) {
+                                ImageMemoryCache.clear()
+                            }
+                        }
                     }
                     remoteList
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    /**
+     * Offline-to-online zero-trace purge consumer:
+     * Executes DELETE_MSG, CLEAR_ALL, and DELETE_BY_SENDER directives on local Room DB
+     * whenever the user reconnects, then cleans up the purge directive once peers acknowledge.
+     */
+    fun syncAndConsumePurgeDirectives(
+        userId: String,
+        conversationId: String,
+        memberUids: List<String>
+    ): Flow<Int> = flow {
+        require(conversationId.isNotBlank()) { "Conversation ID must not be blank" }
+        val path = "conversations/$conversationId/purges"
+        emitAll(
+            db.collection("conversations")
+                .document(conversationId)
+                .collection("purges")
+                .orderBy("createdAt", Query.Direction.ASCENDING)
+                .limit(50L)
+                .snapshots()
+                .map { snapshot ->
+                    recordSnapshotRead(snapshot.metadata.isFromCache, snapshot.size())
+                    val dao = localDao
+                    var applied = 0
+                    val targetCount = memberUids.size.coerceAtLeast(1)
+
+                    for (doc in snapshot.documents) {
+                        val directive = doc.toObject(
+                            RelayPurgeDirective::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        ) ?: continue
+
+                        if (dao != null) {
+                            when (directive.action) {
+                                "DELETE_MSG" -> {
+                                    val targetMsg = directive.targetMessageId
+                                    if (!targetMsg.isNullOrBlank()) {
+                                        dao.deleteMessage(userId, targetMsg)
+                                        ImageMemoryCache.clear()
+                                        applied++
+                                    }
+                                }
+                                "CLEAR_ALL" -> {
+                                    val cutoffMs = (directive.createdAt?.toDate()?.time
+                                        ?: System.currentTimeMillis()) + 1_000L
+                                    dao.deleteMessagesUpTo(userId, conversationId, cutoffMs)
+                                    ImageMemoryCache.clear()
+                                    applied++
+                                }
+                                "DELETE_BY_SENDER" -> {
+                                    val targetSender = directive.targetSenderId ?: directive.actorId
+                                    if (targetSender.isNotBlank()) {
+                                        dao.deleteMessagesBySender(userId, conversationId, targetSender)
+                                        ImageMemoryCache.clear()
+                                        applied++
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!snapshot.metadata.isFromCache) {
+                            val updatedAck = (directive.ackBy + userId).distinct()
+                            if (updatedAck.size >= targetCount) {
+                                runCatching {
+                                    doc.reference.delete().await()
+                                    recordWrite()
+                                    recordRelayCleared()
+                                }
+                            } else if (userId !in directive.ackBy) {
+                                runCatching {
+                                    doc.reference.update(
+                                        "ackBy",
+                                        FieldValue.arrayUnion(userId)
+                                    ).await()
+                                    recordWrite()
+                                }
+                            }
+                        }
+                    }
+                    applied
                 }
                 .catch { error ->
                     val firestoreError = generateSequence(error) { it.cause }
@@ -883,6 +1000,10 @@ class ChatRepository(
                 "creatorId" to uid,
                 "memberUids" to memberMap.keys.toList(),
                 "memberNames" to memberMap.toMap(),
+                "adminUids" to emptyList<String>(),
+                "mutedUids" to emptyList<String>(),
+                "bannedUids" to emptyList<String>(),
+                "onlyAdminsCanPost" to false,
                 "inviteCode" to inviteCode,
                 "lastMessageText" to "Grup dibuat • Kode undangan: $inviteCode",
                 "lastMessageSenderId" to uid,
@@ -938,17 +1059,25 @@ class ChatRepository(
 
             path = "conversations/$conversationId"
             val safeName = currentDisplayName.trim().ifBlank { "Anggota" }.take(60)
-            db.collection("conversations").document(conversationId).update(
-                mapOf(
-                    "memberUids" to FieldValue.arrayUnion(uid),
-                    "memberNames.$uid" to safeName,
-                    "lastJoinCode" to code,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            recordWrite()
-
-            Result.success(conversationId)
+            try {
+                db.collection("conversations").document(conversationId).update(
+                    mapOf(
+                        "memberUids" to FieldValue.arrayUnion(uid),
+                        "memberNames.$uid" to safeName,
+                        "lastJoinCode" to code,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+                recordWrite()
+                Result.success(conversationId)
+            } catch (e: FirebaseFirestoreException) {
+                if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    Result.failure(IllegalStateException("Gagal bergabung: Anda diblokir dari grup ini atau undangan sudah dicabut."))
+                } else {
+                    handleFirestoreError(e, OperationType.UPDATE, path)
+                    Result.failure(e)
+                }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -970,6 +1099,7 @@ class ChatRepository(
                 mapOf(
                     "memberUids" to FieldValue.arrayUnion(target.userId),
                     "memberNames.${target.userId}" to safeName,
+                    "bannedUids" to FieldValue.arrayRemove(target.userId),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -983,18 +1113,288 @@ class ChatRepository(
         }
     }
 
-    suspend fun leaveGroup(conversationId: String): Result<Unit> {
+    suspend fun updateGroupInfo(
+        conversationId: String,
+        title: String,
+        description: String?
+    ): Result<Unit> {
         val path = "conversations/$conversationId"
         return try {
-            val uid = requireUserId()
+            requireUserId()
+            val cleanTitle = title.trim().take(80)
+            require(cleanTitle.isNotEmpty()) { "Nama grup wajib diisi." }
+            val cleanDesc = description?.trim()?.takeIf { it.isNotEmpty() }?.take(200)
             db.collection("conversations").document(conversationId).update(
                 mapOf(
-                    "memberUids" to FieldValue.arrayRemove(uid),
-                    "memberNames.$uid" to FieldValue.delete(),
+                    "title" to cleanTitle,
+                    "description" to (cleanDesc ?: FieldValue.delete()),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
             recordWrite()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun regenerateGroupInviteCode(conversationId: String): Result<String> {
+        val path = "conversations/$conversationId"
+        return try {
+            val uid = requireUserId()
+            val convRef = db.collection("conversations").document(conversationId)
+            val snap = convRef.get().await()
+            recordSnapshotRead(snap.metadata.isFromCache, 1)
+            val conv = snap.toObject(
+                Conversation::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            ) ?: return Result.failure(IllegalStateException("Grup tidak ditemukan."))
+
+            if (!conv.isOwner(uid)) {
+                return Result.failure(IllegalStateException("Hanya Pemilik Grup yang dapat memperbarui kode undangan."))
+            }
+
+            val oldCode = conv.inviteCode?.takeIf { it.isNotBlank() }
+            val newCode = generateInviteCode()
+            val newInviteRef = db.collection("group_invites").document(newCode)
+
+            db.runBatch { batch ->
+                if (oldCode != null && oldCode != newCode) {
+                    batch.delete(db.collection("group_invites").document(oldCode))
+                }
+                batch.set(
+                    newInviteRef,
+                    mapOf(
+                        "inviteCode" to newCode,
+                        "conversationId" to conversationId,
+                        "groupName" to conv.title.ifBlank { "Grup" }.take(80),
+                        "creatorId" to uid,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                batch.update(
+                    convRef,
+                    mapOf(
+                        "inviteCode" to newCode,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+            recordWrite(3L)
+            Result.success(newCode)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun toggleGroupAdmin(
+        conversationId: String,
+        targetUid: String,
+        makeAdmin: Boolean
+    ): Result<Unit> {
+        val path = "conversations/$conversationId"
+        return try {
+            requireUserId()
+            db.collection("conversations").document(conversationId).update(
+                mapOf(
+                    "adminUids" to if (makeAdmin) FieldValue.arrayUnion(targetUid) else FieldValue.arrayRemove(targetUid),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            recordWrite()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun toggleMuteMember(
+        conversationId: String,
+        targetUid: String,
+        mute: Boolean
+    ): Result<Unit> {
+        val path = "conversations/$conversationId"
+        return try {
+            requireUserId()
+            db.collection("conversations").document(conversationId).update(
+                mapOf(
+                    "mutedUids" to if (mute) FieldValue.arrayUnion(targetUid) else FieldValue.arrayRemove(targetUid),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            recordWrite()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun setOnlyAdminsCanPost(
+        conversationId: String,
+        enabled: Boolean
+    ): Result<Unit> {
+        val path = "conversations/$conversationId"
+        return try {
+            requireUserId()
+            db.collection("conversations").document(conversationId).update(
+                mapOf(
+                    "onlyAdminsCanPost" to enabled,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            recordWrite()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun kickMember(
+        conversationId: String,
+        targetUid: String,
+        wipeTheirMessages: Boolean = true
+    ): Result<Unit> {
+        val path = "conversations/$conversationId"
+        return try {
+            val uid = requireUserId()
+            if (wipeTheirMessages) {
+                runCatching {
+                    writePurgeDirective(
+                        conversationId = conversationId,
+                        action = "DELETE_BY_SENDER",
+                        actorId = uid,
+                        targetSenderId = targetUid
+                    )
+                }
+            }
+            db.collection("conversations").document(conversationId).update(
+                mapOf(
+                    "memberUids" to FieldValue.arrayRemove(targetUid),
+                    "memberNames.$targetUid" to FieldValue.delete(),
+                    "adminUids" to FieldValue.arrayRemove(targetUid),
+                    "mutedUids" to FieldValue.arrayRemove(targetUid),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            recordWrite()
+            if (wipeTheirMessages) {
+                localDao?.deleteMessagesBySender(uid, conversationId, targetUid)
+                ImageMemoryCache.clear()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun banMember(
+        conversationId: String,
+        targetUid: String
+    ): Result<Unit> {
+        val path = "conversations/$conversationId"
+        return try {
+            val uid = requireUserId()
+            runCatching {
+                writePurgeDirective(
+                    conversationId = conversationId,
+                    action = "DELETE_BY_SENDER",
+                    actorId = uid,
+                    targetSenderId = targetUid
+                )
+            }
+            db.collection("conversations").document(conversationId).update(
+                mapOf(
+                    "bannedUids" to FieldValue.arrayUnion(targetUid),
+                    "memberUids" to FieldValue.arrayRemove(targetUid),
+                    "memberNames.$targetUid" to FieldValue.delete(),
+                    "adminUids" to FieldValue.arrayRemove(targetUid),
+                    "mutedUids" to FieldValue.arrayRemove(targetUid),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            recordWrite()
+            localDao?.deleteMessagesBySender(uid, conversationId, targetUid)
+            ImageMemoryCache.clear()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun unbanMember(
+        conversationId: String,
+        targetUid: String
+    ): Result<Unit> {
+        val path = "conversations/$conversationId"
+        return try {
+            requireUserId()
+            db.collection("conversations").document(conversationId).update(
+                mapOf(
+                    "bannedUids" to FieldValue.arrayRemove(targetUid),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            recordWrite()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun leaveGroup(
+        conversationId: String,
+        wipeMyMessages: Boolean = true
+    ): Result<Unit> {
+        val path = "conversations/$conversationId"
+        return try {
+            val uid = requireUserId()
+            // Write purge BEFORE removing self from memberUids so security rule isConversationMember passes
+            if (wipeMyMessages) {
+                runCatching {
+                    writePurgeDirective(
+                        conversationId = conversationId,
+                        action = "DELETE_BY_SENDER",
+                        actorId = uid,
+                        targetSenderId = uid
+                    )
+                }
+            }
+            db.collection("conversations").document(conversationId).update(
+                mapOf(
+                    "memberUids" to FieldValue.arrayRemove(uid),
+                    "memberNames.$uid" to FieldValue.delete(),
+                    "adminUids" to FieldValue.arrayRemove(uid),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            recordWrite()
+            localDao?.clearConversationMessages(uid, conversationId)
+            localDao?.deleteConversation(uid, conversationId)
+            ImageMemoryCache.clear()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1255,13 +1655,73 @@ class ChatRepository(
 
     suspend fun clearLocalChatHistory(userId: String, conversationId: String) {
         localDao?.clearConversationMessages(userId, conversationId)
+        ImageMemoryCache.clear()
     }
 
-    suspend fun deleteMessage(conversationId: String, messageId: String): Result<Unit> {
+    /**
+     * Unilateral Telegram-style chat wipe: clears downloaded data locally and dispatches
+     * CLEAR_ALL purge so offline/online peers auto-wipe their local copies without mutual consent.
+     */
+    suspend fun clearChatForEveryone(conversationId: String): Result<Unit> {
+        val path = "conversations/$conversationId"
+        return try {
+            val uid = requireUserId()
+            localDao?.clearConversationMessages(uid, conversationId)
+            ImageMemoryCache.clear()
+
+            if (!conversationId.startsWith("bt_")) {
+                val convRef = db.collection("conversations").document(conversationId)
+                // Clean any pending relay messages still waiting on server
+                runCatching {
+                    val transitSnap = convRef.collection("messages").limit(100L).get().await()
+                    if (!transitSnap.isEmpty) {
+                        db.runBatch { batch ->
+                            transitSnap.documents.forEach { batch.delete(it.reference) }
+                        }.await()
+                        recordWrite(transitSnap.size().toLong())
+                    }
+                }
+                writePurgeDirective(
+                    conversationId = conversationId,
+                    action = "CLEAR_ALL",
+                    actorId = uid
+                )
+                runCatching {
+                    convRef.update(
+                        mapOf(
+                            "lastMessageText" to "Riwayat chat dibersihkan",
+                            "lastMessageSenderId" to uid,
+                            "lastMessageType" to "SYSTEM",
+                            "lastMessageAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                    recordWrite()
+                }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Unilateral zero-trace message deletion: deletes locally, removes transit doc on relay,
+     * and optionally dispatches DELETE_MSG purge directive so peers wipe it even after downloading.
+     */
+    suspend fun deleteMessage(
+        conversationId: String,
+        messageId: String,
+        forEveryone: Boolean = true
+    ): Result<Unit> {
         val path = "conversations/$conversationId/messages/$messageId"
         return try {
             val uid = requireUserId()
             localDao?.deleteMessage(uid, messageId)
+            ImageMemoryCache.clear()
             if (!conversationId.startsWith("bt_")) {
                 runCatching {
                     db.collection("conversations")
@@ -1272,12 +1732,295 @@ class ChatRepository(
                         .await()
                     recordWrite()
                 }
+                if (forEveryone) {
+                    writePurgeDirective(
+                        conversationId = conversationId,
+                        action = "DELETE_MSG",
+                        actorId = uid,
+                        targetMessageId = messageId
+                    )
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Deletes an entire Group (Owner) or Direct Chat (either party) without needing approval.
+     * Any offline peer whose Room vault still holds downloaded messages will auto-wipe on reconnect.
+     */
+    suspend fun deleteConversationCompletely(conversationId: String): Result<Unit> {
+        val path = "conversations/$conversationId"
+        return try {
+            val uid = requireUserId()
+            localDao?.clearConversationMessages(uid, conversationId)
+            localDao?.deleteConversation(uid, conversationId)
+            ImageMemoryCache.clear()
+
+            if (!conversationId.startsWith("bt_")) {
+                val convRef = db.collection("conversations").document(conversationId)
+                val convSnap = runCatching { convRef.get().await() }.getOrNull()
+                val conv = convSnap?.toObject(
+                    Conversation::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+
+                // Best-effort cleanup of transit subcollections before removing root doc
+                runCatching {
+                    val msgs = convRef.collection("messages").limit(100L).get().await()
+                    if (!msgs.isEmpty) {
+                        db.runBatch { b -> msgs.documents.forEach { b.delete(it.reference) } }.await()
+                    }
+                    val purges = convRef.collection("purges").limit(50L).get().await()
+                    if (!purges.isEmpty) {
+                        db.runBatch { b -> purges.documents.forEach { b.delete(it.reference) } }.await()
+                    }
+                }
+
+                if (conv != null && conv.type == "GROUP" && conv.isOwner(uid)) {
+                    conv.inviteCode?.takeIf { it.isNotBlank() }?.let { code ->
+                        runCatching {
+                            db.collection("group_invites").document(code).delete().await()
+                            recordWrite()
+                        }
+                    }
+                }
+
+                convRef.delete().await()
+                recordWrite()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun writePurgeDirective(
+        conversationId: String,
+        action: String,
+        actorId: String,
+        targetMessageId: String? = null,
+        targetSenderId: String? = null
+    ) {
+        val purgeRef = db.collection("conversations")
+            .document(conversationId)
+            .collection("purges")
+            .document()
+        val payload = buildMap<String, Any> {
+            put("conversationId", conversationId)
+            put("action", action)
+            put("actorId", actorId)
+            put("ackBy", listOf(actorId))
+            put("createdAt", FieldValue.serverTimestamp())
+            targetMessageId?.takeIf { it.isNotBlank() }?.let { put("targetMessageId", it) }
+            targetSenderId?.takeIf { it.isNotBlank() }?.let { put("targetSenderId", it) }
+        }
+        purgeRef.set(payload).await()
+        recordWrite()
+    }
+
+    fun observeActiveCall(conversationId: String): Flow<ActiveCallSession?> = flow {
+        require(conversationId.isNotBlank()) { "Conversation ID must not be blank" }
+        val path = "conversations/$conversationId/active_call/current"
+        emitAll(
+            db.collection("conversations")
+                .document(conversationId)
+                .collection("active_call")
+                .document("current")
+                .snapshots()
+                .map { snapshot ->
+                    recordSnapshotRead(snapshot.metadata.isFromCache, 1)
+                    if (!snapshot.exists()) return@map null
+                    val call = snapshot.toObject(
+                        ActiveCallSession::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ) ?: return@map null
+                    if (call.participantUids.isEmpty()) null else call
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser != null) {
+                        handleFirestoreError(exceptionToLog, OperationType.GET, path)
+                    }
+                    emit(null)
+                }
+        )
+    }
+
+    suspend fun startOrJoinCallSession(
+        conversation: Conversation,
+        withVideo: Boolean,
+        displayName: String
+    ): Result<ActiveCallSession> {
+        val path = "conversations/${conversation.id}/active_call/current"
+        return try {
+            val uid = requireUserId()
+            val safeName = displayName.trim().ifBlank { "Pengguna Exynos" }.take(60)
+            val safeTitle = conversation.displayTitle(uid).trim().ifBlank { "Panggilan" }.take(80)
+            val convType = if (conversation.type == "GROUP") "GROUP" else "DIRECT"
+            val roomName = buildLiveKitRoomName(conversation.id)
+            val callRef = db.collection("conversations")
+                .document(conversation.id)
+                .collection("active_call")
+                .document("current")
+
+            val existingSnap = callRef.get().await()
+            recordSnapshotRead(existingSnap.metadata.isFromCache, 1)
+
+            val session = if (existingSnap.exists()) {
+                val existing = existingSnap.toObject(
+                    ActiveCallSession::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+                val updatedCallType = if (withVideo || existing?.callType == "VIDEO") "VIDEO" else "VOICE"
+                val updatePayload = buildMap<String, Any> {
+                    put("callType", updatedCallType)
+                    put("participantUids", FieldValue.arrayUnion(uid))
+                    put("participantNames.$uid", safeName)
+                    put("declinedUids", FieldValue.arrayRemove(uid))
+                    if (existing == null || existing.participantUids.isEmpty()) {
+                        put("initiatorId", uid)
+                        put("initiatorName", safeName)
+                    }
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                callRef.update(updatePayload).await()
+                recordWrite()
+                val updatedUids = ((existing?.participantUids ?: emptyList()) + uid).distinct()
+                val updatedNames = (existing?.participantNames ?: emptyMap()) + (uid to safeName)
+                ActiveCallSession(
+                    conversationId = conversation.id,
+                    conversationTitle = existing?.conversationTitle?.ifBlank { safeTitle } ?: safeTitle,
+                    conversationType = existing?.conversationType ?: convType,
+                    roomName = existing?.roomName?.ifBlank { roomName } ?: roomName,
+                    initiatorId = existing?.initiatorId?.ifBlank { uid } ?: uid,
+                    initiatorName = existing?.initiatorName?.ifBlank { safeName } ?: safeName,
+                    callType = updatedCallType,
+                    status = "ACTIVE",
+                    participantUids = updatedUids,
+                    participantNames = updatedNames,
+                    declinedUids = (existing?.declinedUids ?: emptyList()).filter { it != uid }
+                )
+            } else {
+                val payload = mapOf(
+                    "conversationId" to conversation.id,
+                    "conversationTitle" to safeTitle,
+                    "conversationType" to convType,
+                    "roomName" to roomName,
+                    "initiatorId" to uid,
+                    "initiatorName" to safeName,
+                    "callType" to if (withVideo) "VIDEO" else "VOICE",
+                    "status" to "ACTIVE",
+                    "participantUids" to listOf(uid),
+                    "participantNames" to mapOf(uid to safeName),
+                    "declinedUids" to emptyList<String>(),
+                    "startedAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                callRef.set(payload).await()
+                recordWrite()
+                ActiveCallSession(
+                    conversationId = conversation.id,
+                    conversationTitle = safeTitle,
+                    conversationType = convType,
+                    roomName = roomName,
+                    initiatorId = uid,
+                    initiatorName = safeName,
+                    callType = if (withVideo) "VIDEO" else "VOICE",
+                    status = "ACTIVE",
+                    participantUids = listOf(uid),
+                    participantNames = mapOf(uid to safeName)
+                )
+            }
+            Result.success(session)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun declineCallSession(conversationId: String): Result<Unit> {
+        val path = "conversations/$conversationId/active_call/current"
+        return try {
+            val uid = auth.currentUser?.uid?.takeIf { it.isNotBlank() } ?: return Result.success(Unit)
+            val callRef = db.collection("conversations")
+                .document(conversationId)
+                .collection("active_call")
+                .document("current")
+            val snap = callRef.get().await()
+            if (!snap.exists()) return Result.success(Unit)
+            val existing = snap.toObject(
+                ActiveCallSession::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            ) ?: return Result.success(Unit)
+
+            if (existing.conversationType == "DIRECT" && existing.participantUids.size <= 1) {
+                callRef.delete().await()
+            } else {
+                callRef.update(
+                    mapOf(
+                        "declinedUids" to FieldValue.arrayUnion(uid),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            recordWrite()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun leaveCallSession(conversationId: String): Result<Unit> {
+        val path = "conversations/$conversationId/active_call/current"
+        return try {
+            val uid = auth.currentUser?.uid?.takeIf { it.isNotBlank() } ?: return Result.success(Unit)
+            val callRef = db.collection("conversations")
+                .document(conversationId)
+                .collection("active_call")
+                .document("current")
+            val snap = callRef.get().await()
+            if (!snap.exists()) return Result.success(Unit)
+            val existing = snap.toObject(
+                ActiveCallSession::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            ) ?: return Result.success(Unit)
+
+            val remaining = existing.participantUids.filter { it != uid }
+            if (existing.conversationType == "DIRECT" || remaining.isEmpty()) {
+                callRef.delete().await()
+            } else {
+                callRef.update(
+                    mapOf(
+                        "participantUids" to FieldValue.arrayRemove(uid),
+                        "participantNames.$uid" to FieldValue.delete(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            recordWrite()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
             Result.failure(e)
         }
     }
@@ -1296,6 +2039,13 @@ class ChatRepository(
         fun btConversationId(deviceAddress: String): String {
             val clean = deviceAddress.uppercase().replace(":", "").replace("-", "")
             return "bt_$clean"
+        }
+
+        fun buildLiveKitRoomName(conversationId: String): String {
+            val safe = conversationId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+                .ifBlank { "room" }
+                .take(64)
+            return "exynos_$safe"
         }
     }
 }

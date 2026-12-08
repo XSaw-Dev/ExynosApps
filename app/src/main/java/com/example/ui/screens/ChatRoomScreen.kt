@@ -1,14 +1,17 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -58,14 +61,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.BluetoothConnected
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Download
@@ -73,12 +79,14 @@ import androidx.compose.material.icons.filled.EmojiEmotions
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -87,7 +95,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
@@ -123,6 +130,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.model.ActiveCallSession
 import com.example.data.model.ChatMessage
 import com.example.data.model.Conversation
 import com.example.data.model.TransportMode
@@ -167,13 +175,26 @@ fun ChatRoomScreen(
     onClearReply: () -> Unit = {},
     onToggleReaction: (ChatMessage, String) -> Unit = { _, _ -> },
     onTogglePinMessage: (String) -> Unit = {},
-    onDeleteMessage: (String) -> Unit,
-    onClearLocalHistory: () -> Unit = {},
+    onDeleteMessage: (messageId: String, forEveryone: Boolean) -> Unit,
+    onClearChatHistory: (forEveryone: Boolean) -> Unit = {},
+    onDeleteConversation: () -> Unit = {},
     onInChatSearchChanged: (String) -> Unit = {},
     onTypingChanged: (Boolean) -> Unit = {},
     onOpenBluetoothSheet: () -> Unit = {},
     onAddMemberByHandle: (String) -> Unit,
-    onLeaveGroup: () -> Unit,
+    onUpdateGroupInfo: (title: String, description: String?) -> Unit = { _, _ -> },
+    onRegenerateGroupInviteCode: () -> Unit = {},
+    onSetOnlyAdminsCanPost: (Boolean) -> Unit = {},
+    onToggleGroupAdmin: (targetUid: String, makeAdmin: Boolean) -> Unit = { _, _ -> },
+    onToggleMuteMember: (targetUid: String, mute: Boolean) -> Unit = { _, _ -> },
+    onKickMember: (targetUid: String, wipeMessages: Boolean) -> Unit = { _, _ -> },
+    onBanMember: (targetUid: String) -> Unit = {},
+    onUnbanMember: (targetUid: String) -> Unit = {},
+    onLeaveGroup: (wipeMyMessages: Boolean) -> Unit,
+    activeCall: ActiveCallSession? = null,
+    isCurrentUserInThisCall: Boolean = false,
+    onStartCall: (withVideo: Boolean) -> Unit = {},
+    onOpenOngoingCall: () -> Unit = {},
     statusBanner: String? = null,
     onClearBanner: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -185,8 +206,10 @@ fun ChatRoomScreen(
     var showSearchBar by remember { mutableStateOf(false) }
     var showEmojiTray by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
-    var showGroupInfoDialog by remember { mutableStateOf(false) }
+    var showGroupModerationSheet by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var clearConfirmForEveryone by remember { mutableStateOf(true) }
+    var showDeleteConversationConfirm by remember { mutableStateOf(false) }
     var selectedActionMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var fullscreenViewerData by remember { mutableStateOf<Pair<Bitmap, ChatMessage>?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -218,6 +241,38 @@ fun ChatRoomScreen(
             }
         }
     )
+
+    var pendingStartWithVideo by remember { mutableStateOf<Boolean?>(null) }
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val withVideo = pendingStartWithVideo
+        pendingStartWithVideo = null
+        if (withVideo != null) {
+            val micOk = results[Manifest.permission.RECORD_AUDIO] == true ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            if (micOk) {
+                onStartCall(withVideo)
+            } else {
+                Toast.makeText(context, "Izin mikrofon diperlukan untuk melakukan panggilan.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun triggerCallWithPermissions(withVideo: Boolean) {
+        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val needed = buildList {
+            if (!hasMic) add(Manifest.permission.RECORD_AUDIO)
+            if (withVideo && !hasCam) add(Manifest.permission.CAMERA)
+        }
+        if (needed.isEmpty()) {
+            onStartCall(withVideo)
+        } else {
+            pendingStartWithVideo = withVideo
+            callPermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
 
     val isBluetoothChat = conversation.type == "BLUETOOTH" ||
         (transportMode == TransportMode.BLUETOOTH_P2P && conversation.id.startsWith("bt_"))
@@ -265,7 +320,11 @@ fun ChatRoomScreen(
                         }
                     },
                     title = {
-                        Column {
+                        Column(
+                            modifier = if (conversation.type == "GROUP") {
+                                Modifier.clickable { showGroupModerationSheet = true }
+                            } else Modifier
+                        ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
                                     text = conversation.displayTitle(currentUserId),
@@ -305,10 +364,10 @@ fun ChatRoomScreen(
                                 isBluetoothChat && bluetoothPeerTyping -> "sedang mengetik via Bluetooth..."
                                 isBluetoothChat -> "Mode Bluetooth • Tanpa Internet / Server"
                                 conversation.type == "GROUP" -> {
-                                    val codeSuffix = conversation.inviteCode?.let { " • Kode: $it" } ?: ""
-                                    "${conversation.memberUids.size} anggota • Relay Server$codeSuffix"
+                                    val lockSuffix = if (conversation.onlyAdminsCanPost) " • Hanya Admin" else ""
+                                    "${conversation.memberUids.size} anggota$lockSuffix • Ketuk info grup"
                                 }
-                                else -> "Relay Penengah • Hapus Otomatis di Server"
+                                else -> "Relay Penengah • Hapus Tanpa Jejak"
                             }
                             Text(
                                 text = subtitle,
@@ -320,6 +379,38 @@ fun ChatRoomScreen(
                         }
                     },
                     actions = {
+                        if (!isBluetoothChat) {
+                            IconButton(
+                                onClick = {
+                                    if (isCurrentUserInThisCall) onOpenOngoingCall()
+                                    else triggerCallWithPermissions(withVideo = false)
+                                },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("chat_voice_call_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Call,
+                                    contentDescription = if (conversation.type == "GROUP") "Voice Call Grup" else "Telepon Suara",
+                                    tint = if (activeCall != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (isCurrentUserInThisCall) onOpenOngoingCall()
+                                    else triggerCallWithPermissions(withVideo = true)
+                                },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("chat_video_call_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Videocam,
+                                    contentDescription = if (conversation.type == "GROUP") "Video Call Grup" else "Video Call",
+                                    tint = if (activeCall != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = {
                                 showSearchBar = !showSearchBar
@@ -336,14 +427,14 @@ fun ChatRoomScreen(
                         }
                         if (conversation.type == "GROUP") {
                             IconButton(
-                                onClick = { showGroupInfoDialog = true },
+                                onClick = { showGroupModerationSheet = true },
                                 modifier = Modifier
                                     .size(48.dp)
                                     .testTag("group_info_button")
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Info,
-                                    contentDescription = "Info Grup"
+                                    contentDescription = "Kelola & Moderasi Grup"
                                 )
                             }
                         }
@@ -363,6 +454,16 @@ fun ChatRoomScreen(
                                 expanded = showOverflowMenu,
                                 onDismissRequest = { showOverflowMenu = false }
                             ) {
+                                if (conversation.type == "GROUP") {
+                                    DropdownMenuItem(
+                                        text = { Text("Kelola & Moderasi Grup") },
+                                        leadingIcon = { Icon(Icons.Filled.Group, contentDescription = null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showGroupModerationSheet = true
+                                        }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text("Mode Bluetooth P2P") },
                                     leadingIcon = { Icon(Icons.Filled.BluetoothConnected, contentDescription = null) },
@@ -371,18 +472,133 @@ fun ChatRoomScreen(
                                         onOpenBluetoothSheet()
                                     }
                                 )
+                                val canClearForAll = conversation.type != "GROUP" || conversation.isAdmin(currentUserId)
+                                if (canClearForAll) {
+                                    DropdownMenuItem(
+                                        text = { Text("Bersihkan Chat (Untuk Semua)") },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Filled.DeleteSweep,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error
+                                            )
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            clearConfirmForEveryone = true
+                                            showClearConfirm = true
+                                        }
+                                    )
+                                }
                                 DropdownMenuItem(
-                                    text = { Text("Bersihkan Riwayat Lokal") },
+                                    text = { Text("Bersihkan Riwayat di HP Saya") },
                                     leadingIcon = { Icon(Icons.Filled.DeleteOutline, contentDescription = null) },
                                     onClick = {
                                         showOverflowMenu = false
+                                        clearConfirmForEveryone = false
                                         showClearConfirm = true
                                     }
                                 )
+                                val canDeleteWholeChat = conversation.type != "GROUP" || conversation.isOwner(currentUserId)
+                                if (canDeleteWholeChat) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = if (conversation.type == "GROUP") "Hapus Grup Permanen" else "Hapus Obrolan Tanpa Sisa",
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Filled.DeleteForever,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error
+                                            )
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showDeleteConversationConfirm = true
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
                 )
+
+                // Active Call / Group Meet Join Banner (WhatsApp / Telegram style)
+                AnimatedVisibility(
+                    visible = !isBluetoothChat && activeCall != null,
+                    enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    activeCall?.let { call ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    if (isCurrentUserInThisCall) onOpenOngoingCall()
+                                    else triggerCallWithPermissions(withVideo = call.isVideoCall)
+                                }
+                                .testTag("chat_active_call_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = if (call.isVideoCall) Icons.Filled.Videocam else Icons.Filled.Call,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isCurrentUserInThisCall) {
+                                            "Anda berada dalam panggilan"
+                                        } else if (call.conversationType == "GROUP") {
+                                            "Meet Grup Berlangsung (${call.participantUids.size} peserta)"
+                                        } else {
+                                            "Panggilan Berlangsung"
+                                        },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val namesPreview = call.participantNames.values
+                                        .filter { it.isNotBlank() }
+                                        .take(3)
+                                        .joinToString(", ")
+                                    Text(
+                                        text = if (namesPreview.isNotBlank()) "Peserta: $namesPreview" else "Ketuk untuk bergabung",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Surface(
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    shape = RoundedCornerShape(50)
+                                ) {
+                                    Text(
+                                        text = if (isCurrentUserInThisCall) "Buka" else "Gabung",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSecondary,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // Animated In-Chat Search Field
                 AnimatedVisibility(
@@ -723,167 +939,206 @@ fun ChatRoomScreen(
                 }
             }
 
-            // Quick Emoji Tray
-            AnimatedVisibility(
-                visible = showEmojiTray,
-                enter = expandVertically(spring(dampingRatio = Spring.DampingRatioLowBouncy)) + fadeIn(),
-                exit = shrinkVertically() + fadeOut()
-            ) {
+            // Quick Emoji Tray & Unlimited Message Composer Bar (or Mute / Announcement Guard)
+            val canPost = conversation.canPost(currentUserId)
+            val isMuted = conversation.isMuted(currentUserId)
+
+            if (!canPost) {
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-                    modifier = Modifier.fillMaxWidth()
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    tonalElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("group_composer_locked_banner")
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
                     ) {
-                        QUICK_EMOJI_TRAY.forEach { emoji ->
-                            Surface(
-                                color = MaterialTheme.colorScheme.surface,
-                                shape = CircleShape,
-                                modifier = Modifier
-                                    .size(42.dp)
-                                    .clip(CircleShape)
-                                    .clickable { messageInput += emoji }
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(text = emoji, fontSize = 20.sp)
+                        Icon(
+                            imageVector = if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.Filled.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isMuted) {
+                                "Anda sedang dibisukan oleh Admin di grup ini."
+                            } else {
+                                "Mode Pengumuman aktif • Hanya Pemilik & Admin yang dapat mengirim pesan."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                // Quick Emoji Tray
+                AnimatedVisibility(
+                    visible = showEmojiTray,
+                    enter = expandVertically(spring(dampingRatio = Spring.DampingRatioLowBouncy)) + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            QUICK_EMOJI_TRAY.forEach { emoji ->
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surface,
+                                    shape = CircleShape,
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .clip(CircleShape)
+                                        .clickable { messageInput += emoji }
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(text = emoji, fontSize = 20.sp)
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            // Unlimited Message Composer Bar
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                tonalElevation = 2.dp,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 6.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                // Unlimited Message Composer Bar
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    IconButton(
-                        onClick = { showEmojiTray = !showEmojiTray },
+                    Row(
                         modifier = Modifier
-                            .size(44.dp)
-                            .testTag("emoji_tray_button")
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.EmojiEmotions,
-                            contentDescription = "Buka emoji cepat",
-                            tint = if (showEmojiTray) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    IconButton(
-                        onClick = {
-                            photoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        IconButton(
+                            onClick = { showEmojiTray = !showEmojiTray },
+                            modifier = Modifier
+                                .size(44.dp)
+                                .testTag("emoji_tray_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.EmojiEmotions,
+                                contentDescription = "Buka emoji cepat",
+                                tint = if (showEmojiTray) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                        },
-                        enabled = !isCompressingImage && !isSendingMessage,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .testTag("pick_image_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.AddPhotoAlternate,
-                            contentDescription = "Pilih gambar untuk dikompresi",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
+                        }
 
-                    OutlinedTextField(
-                        value = messageInput,
-                        onValueChange = { next ->
-                            val wasBlank = messageInput.isBlank()
-                            messageInput = next
-                            val nowBlank = next.isBlank()
-                            if (wasBlank != nowBlank) {
-                                onTypingChanged(!nowBlank)
-                            }
-                        },
-                        placeholder = {
-                            Text(
-                                text = when {
-                                    pendingCompressedImage != null -> "Tambah keterangan foto..."
-                                    isBluetoothChat -> "Kirim pesan Bluetooth..."
-                                    else -> "Tulis pesan tanpa batas..."
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        },
-                        shape = RoundedCornerShape(24.dp),
-                        maxLines = 4,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("message_input")
-                    )
-
-                    Spacer(modifier = Modifier.width(6.dp))
-
-                    val canSend = !isSendingMessage && !isCompressingImage &&
-                        (messageInput.isNotBlank() || pendingCompressedImage != null)
-
-                    val sendBg by animateColorAsState(
-                        targetValue = if (canSend) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.surfaceVariant,
-                        animationSpec = spring(stiffness = Spring.StiffnessMedium),
-                        label = "sendBg"
-                    )
-                    val sendScale by animateFloatAsState(
-                        targetValue = if (canSend) 1f else 0.92f,
-                        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
-                        label = "sendScale"
-                    )
-
-                    IconButton(
-                        onClick = {
-                            val toSend = messageInput
-                            messageInput = ""
-                            onTypingChanged(false)
-                            onSendMessage(toSend)
-                        },
-                        enabled = canSend,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .graphicsLayer {
-                                scaleX = sendScale
-                                scaleY = sendScale
-                            }
-                            .clip(CircleShape)
-                            .background(sendBg)
-                            .testTag("send_message_button")
-                    ) {
-                        AnimatedContent(
-                            targetState = isSendingMessage,
-                            transitionSpec = {
-                                (scaleIn(spring()) + fadeIn()) togetherWith (scaleOut() + fadeOut())
+                        IconButton(
+                            onClick = {
+                                photoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
                             },
-                            label = "sendContent"
-                        ) { sending ->
-                            if (sending) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary
+                            enabled = !isCompressingImage && !isSendingMessage,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .testTag("pick_image_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AddPhotoAlternate,
+                                contentDescription = "Pilih gambar untuk dikompresi",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = messageInput,
+                            onValueChange = { next ->
+                                val wasBlank = messageInput.isBlank()
+                                messageInput = next
+                                val nowBlank = next.isBlank()
+                                if (wasBlank != nowBlank) {
+                                    onTypingChanged(!nowBlank)
+                                }
+                            },
+                            placeholder = {
+                                Text(
+                                    text = when {
+                                        pendingCompressedImage != null -> "Tambah keterangan foto..."
+                                        isBluetoothChat -> "Kirim pesan Bluetooth..."
+                                        else -> "Tulis pesan tanpa batas..."
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "Kirim pesan",
-                                    tint = if (canSend) MaterialTheme.colorScheme.onPrimary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                            },
+                            shape = RoundedCornerShape(24.dp),
+                            maxLines = 4,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("message_input")
+                        )
+
+                        Spacer(modifier = Modifier.width(6.dp))
+
+                        val canSend = !isSendingMessage && !isCompressingImage &&
+                            (messageInput.isNotBlank() || pendingCompressedImage != null)
+
+                        val sendBg by animateColorAsState(
+                            targetValue = if (canSend) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                            animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                            label = "sendBg"
+                        )
+                        val sendScale by animateFloatAsState(
+                            targetValue = if (canSend) 1f else 0.92f,
+                            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+                            label = "sendScale"
+                        )
+
+                        IconButton(
+                            onClick = {
+                                val toSend = messageInput
+                                messageInput = ""
+                                onTypingChanged(false)
+                                onSendMessage(toSend)
+                            },
+                            enabled = canSend,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .graphicsLayer {
+                                    scaleX = sendScale
+                                    scaleY = sendScale
+                                }
+                                .clip(CircleShape)
+                                .background(sendBg)
+                                .testTag("send_message_button")
+                        ) {
+                            AnimatedContent(
+                                targetState = isSendingMessage,
+                                transitionSpec = {
+                                    (scaleIn(spring()) + fadeIn()) togetherWith (scaleOut() + fadeOut())
+                                },
+                                label = "sendContent"
+                            ) { sending ->
+                                if (sending) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "Kirim pesan",
+                                        tint = if (canSend) MaterialTheme.colorScheme.onPrimary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
                     }
@@ -968,12 +1223,26 @@ fun ChatRoomScreen(
                         }
                     )
                 }
+                val canDeleteForEveryone = conversation.type != "GROUP" ||
+                    actionMsg.senderId == currentUserId ||
+                    conversation.isAdmin(currentUserId)
+                if (canDeleteForEveryone) {
+                    ActionSheetRow(
+                        icon = Icons.Filled.DeleteForever,
+                        label = "Hapus Untuk Semua (Tanpa Sisa)",
+                        isDestructive = true,
+                        onClick = {
+                            onDeleteMessage(actionMsg.id, true)
+                            selectedActionMessage = null
+                        }
+                    )
+                }
                 ActionSheetRow(
                     icon = Icons.Filled.DeleteOutline,
-                    label = "Hapus Pesan",
-                    isDestructive = true,
+                    label = "Hapus di HP Saya Saja",
+                    isDestructive = !canDeleteForEveryone,
                     onClick = {
-                        onDeleteMessage(actionMsg.id)
+                        onDeleteMessage(actionMsg.id, false)
                         selectedActionMessage = null
                     }
                 )
@@ -984,14 +1253,34 @@ fun ChatRoomScreen(
     if (showClearConfirm) {
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
-            title = { Text("Bersihkan Riwayat Lokal?") },
-            text = { Text("Pesan yang sudah diunduh di HP ini untuk obrolan ini akan dihapus.") },
+            title = {
+                Text(
+                    if (clearConfirmForEveryone) "Hapus Chat Tanpa Sisa?"
+                    else "Bersihkan Riwayat Lokal?"
+                )
+            },
+            text = {
+                Text(
+                    if (clearConfirmForEveryone) {
+                        "Semua pesan & gambar terunduh di HP Anda dan lawan bicara (termasuk yang sedang offline saat mereka online nanti) akan otomatis terhapus tanpa persetujuan."
+                    } else {
+                        "Pesan yang sudah diunduh di HP ini untuk obrolan ini akan dihapus."
+                    }
+                )
+            },
             confirmButton = {
-                Button(onClick = {
-                    showClearConfirm = false
-                    onClearLocalHistory()
-                }) {
-                    Text("Bersihkan")
+                Button(
+                    onClick = {
+                        showClearConfirm = false
+                        onClearChatHistory(clearConfirmForEveryone)
+                    },
+                    colors = if (clearConfirmForEveryone) {
+                        ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    } else {
+                        ButtonDefaults.buttonColors()
+                    }
+                ) {
+                    Text(if (clearConfirmForEveryone) "Hapus Tanpa Sisa" else "Bersihkan")
                 }
             },
             dismissButton = {
@@ -1002,8 +1291,41 @@ fun ChatRoomScreen(
         )
     }
 
-    if (showGroupInfoDialog) {
-        GroupInfoDialog(
+    if (showDeleteConversationConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConversationConfirm = false },
+            title = {
+                Text(
+                    if (conversation.type == "GROUP") "Hapus Grup Permanen?"
+                    else "Hapus Obrolan Tanpa Sisa?"
+                )
+            },
+            text = {
+                Text(
+                    "Obrolan beserta seluruh pesan dan gambar yang sudah terunduh akan dihapus dari HP Anda dan HP lawan bicara/anggota (auto-wipe saat online)."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteConversationConfirm = false
+                        onDeleteConversation()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Hapus Permanen")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConversationConfirm = false }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
+    if (showGroupModerationSheet) {
+        GroupModerationSheet(
             conversation = conversation,
             currentUserId = currentUserId,
             onCopyCode = { code ->
@@ -1011,12 +1333,25 @@ fun ChatRoomScreen(
                 clipboard.setPrimaryClip(ClipData.newPlainText("Kode Grup", code))
                 Toast.makeText(context, "Kode undangan disalin", Toast.LENGTH_SHORT).show()
             },
+            onRegenerateCode = onRegenerateGroupInviteCode,
+            onUpdateGroupInfo = onUpdateGroupInfo,
+            onSetOnlyAdminsCanPost = onSetOnlyAdminsCanPost,
             onAddMember = onAddMemberByHandle,
-            onLeaveGroup = {
-                showGroupInfoDialog = false
-                onLeaveGroup()
+            onToggleAdmin = onToggleGroupAdmin,
+            onToggleMute = onToggleMuteMember,
+            onKickMember = onKickMember,
+            onBanMember = onBanMember,
+            onUnbanMember = onUnbanMember,
+            onClearGroupChatForAll = { onClearChatHistory(true) },
+            onLeaveGroup = { wipeMyMessages ->
+                showGroupModerationSheet = false
+                onLeaveGroup(wipeMyMessages)
             },
-            onDismiss = { showGroupInfoDialog = false }
+            onDeleteGroupCompletely = {
+                showGroupModerationSheet = false
+                onDeleteConversation()
+            },
+            onDismiss = { showGroupModerationSheet = false }
         )
     }
 
@@ -1438,118 +1773,7 @@ private fun CompressedImageBubbleContent(
     }
 }
 
-@Composable
-private fun GroupInfoDialog(
-    conversation: Conversation,
-    currentUserId: String,
-    onCopyCode: (String) -> Unit,
-    onAddMember: (String) -> Unit,
-    onLeaveGroup: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    var memberHandle by remember { mutableStateOf("") }
-    val isCreator = conversation.creatorId == currentUserId
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(conversation.title) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (!conversation.description.isNullOrBlank()) {
-                    Text(
-                        text = conversation.description,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                conversation.inviteCode?.let { code ->
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column {
-                                Text(
-                                    text = "Kode Undangan Grup",
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                                Text(
-                                    text = code,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                            IconButton(
-                                onClick = { onCopyCode(code) },
-                                modifier = Modifier.size(48.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.ContentCopy,
-                                    contentDescription = "Salin kode undangan"
-                                )
-                            }
-                        }
-                    }
-                }
-
-                Text(
-                    text = "Anggota (${conversation.memberUids.size}):",
-                    style = MaterialTheme.typography.titleSmall
-                )
-                conversation.memberUids.take(8).forEach { uid ->
-                    val name = conversation.memberNames[uid] ?: uid.take(8)
-                    val roleSuffix = if (uid == conversation.creatorId) " (Admin)" else ""
-                    Text(
-                        text = "• $name$roleSuffix",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                }
-
-                if (isCreator) {
-                    OutlinedTextField(
-                        value = memberHandle,
-                        onValueChange = { memberHandle = it },
-                        label = { Text("Tambah anggota via @username / ID") },
-                        placeholder = { Text("@username atau exy_xxxxxxxx") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Button(
-                        onClick = {
-                            onAddMember(memberHandle)
-                            memberHandle = ""
-                        },
-                        enabled = memberHandle.trim().length >= 4,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Filled.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Tambah ke Grup")
-                    }
-                } else {
-                    OutlinedButton(
-                        onClick = onLeaveGroup,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Keluar dari Grup")
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Tutup")
-            }
-        }
-    )
-}
 
 private fun formatTimeShort(date: Date?): String {
     if (date == null) return "Mengirim..."

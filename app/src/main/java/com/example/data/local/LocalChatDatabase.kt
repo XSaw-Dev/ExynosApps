@@ -28,6 +28,10 @@ data class LocalConversationEntity(
     val creatorId: String = "",
     val memberUidsJson: String = "[]",
     val memberNamesJson: String = "{}",
+    val adminUidsJson: String = "[]",
+    val mutedUidsJson: String = "[]",
+    val bannedUidsJson: String = "[]",
+    val onlyAdminsCanPost: Boolean = false,
     val inviteCode: String? = null,
     val bluetoothAddress: String? = null,
     val lastMessageText: String = "",
@@ -39,14 +43,10 @@ data class LocalConversationEntity(
     val updatedAtMillis: Long = 0L
 ) {
     fun toConversation(): Conversation {
-        val uids = mutableListOf<String>()
-        runCatching {
-            val arr = JSONArray(memberUidsJson)
-            for (i in 0 until arr.length()) {
-                val v = arr.optString(i)
-                if (v.isNotBlank()) uids.add(v)
-            }
-        }
+        val uids = parseStringList(memberUidsJson)
+        val admins = parseStringList(adminUidsJson)
+        val muted = parseStringList(mutedUidsJson)
+        val banned = parseStringList(bannedUidsJson)
         val names = linkedMapOf<String, String>()
         runCatching {
             val obj = JSONObject(memberNamesJson)
@@ -64,6 +64,10 @@ data class LocalConversationEntity(
             creatorId = creatorId,
             memberUids = uids,
             memberNames = names,
+            adminUids = admins,
+            mutedUids = muted,
+            bannedUids = banned,
+            onlyAdminsCanPost = onlyAdminsCanPost,
             inviteCode = inviteCode,
             lastMessageText = lastMessageText,
             lastMessageSenderId = lastMessageSenderId,
@@ -77,13 +81,27 @@ data class LocalConversationEntity(
     }
 
     companion object {
+        private fun parseStringList(rawJson: String): List<String> {
+            val out = mutableListOf<String>()
+            runCatching {
+                val arr = JSONArray(rawJson)
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i)
+                    if (v.isNotBlank()) out.add(v)
+                }
+            }
+            return out
+        }
+
+        private fun encodeStringList(items: List<String>): String =
+            JSONArray().apply { items.forEach { put(it) } }.toString()
+
         fun fromConversation(
             ownerUid: String,
             conv: Conversation,
             unreadCount: Int = 0,
             bluetoothAddress: String? = null
         ): LocalConversationEntity {
-            val uidsArr = JSONArray().apply { conv.memberUids.forEach { put(it) } }
             val namesObj = JSONObject().apply {
                 conv.memberNames.forEach { (k, v) -> put(k, v) }
             }
@@ -95,8 +113,12 @@ data class LocalConversationEntity(
                 title = conv.title,
                 description = conv.description,
                 creatorId = conv.creatorId,
-                memberUidsJson = uidsArr.toString(),
+                memberUidsJson = encodeStringList(conv.memberUids),
                 memberNamesJson = namesObj.toString(),
+                adminUidsJson = encodeStringList(conv.adminUids),
+                mutedUidsJson = encodeStringList(conv.mutedUids),
+                bannedUidsJson = encodeStringList(conv.bannedUids),
+                onlyAdminsCanPost = conv.onlyAdminsCanPost,
                 inviteCode = conv.inviteCode,
                 bluetoothAddress = bluetoothAddress,
                 lastMessageText = conv.lastMessageText,
@@ -227,11 +249,17 @@ interface LocalChatDao {
     @Query("SELECT * FROM local_conversations WHERE ownerUid = :ownerUid AND id = :conversationId LIMIT 1")
     suspend fun getConversation(ownerUid: String, conversationId: String): LocalConversationEntity?
 
+    @Query("SELECT * FROM local_conversations WHERE ownerUid = :ownerUid")
+    suspend fun getConversationsSnapshot(ownerUid: String): List<LocalConversationEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertConversation(item: LocalConversationEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertConversations(items: List<LocalConversationEntity>)
+
+    @Query("DELETE FROM local_conversations WHERE ownerUid = :ownerUid AND id = :conversationId")
+    suspend fun deleteConversation(ownerUid: String, conversationId: String)
 
     @Query("UPDATE local_conversations SET unreadCount = 0 WHERE ownerUid = :ownerUid AND id = :conversationId")
     suspend fun resetUnread(ownerUid: String, conversationId: String)
@@ -269,13 +297,19 @@ interface LocalChatDao {
     @Query("DELETE FROM local_messages WHERE ownerUid = :ownerUid AND conversationId = :conversationId")
     suspend fun clearConversationMessages(ownerUid: String, conversationId: String)
 
+    @Query("DELETE FROM local_messages WHERE ownerUid = :ownerUid AND conversationId = :conversationId AND createdAtMillis <= :cutoffMillis")
+    suspend fun deleteMessagesUpTo(ownerUid: String, conversationId: String, cutoffMillis: Long)
+
+    @Query("DELETE FROM local_messages WHERE ownerUid = :ownerUid AND conversationId = :conversationId AND senderId = :senderId")
+    suspend fun deleteMessagesBySender(ownerUid: String, conversationId: String, senderId: String)
+
     @Query("SELECT COUNT(*) FROM local_messages WHERE ownerUid = :ownerUid AND serverCleared = 1")
     fun observeServerClearedCount(ownerUid: String): Flow<Int>
 }
 
 @Database(
     entities = [LocalConversationEntity::class, LocalMessageEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class ExynosLocalDatabase : RoomDatabase() {
